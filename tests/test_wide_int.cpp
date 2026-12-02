@@ -352,6 +352,25 @@ void binary_cases(Operand a, Operand b) {
     if (b.low != 0)
         check(ua / b.low == ua / UInt128(b.low) && ua % b.low == ua % UInt128(b.low), "unsigned / uint64", a.low,
               a.high);
+    // Signed division toward zero, the remainder of the dividend's sign and smaller than the divisor in size (not by
+    // zero, nor the most negative value by -1, both undefined for the native type), and a divisor of 64 bits converted
+    // at the operator (piecewise_recenter.cpp's (step * span + 3) / 4).
+    const Int128 lowest = Int128(1) << 127;
+    if (sb != Int128(0) && !(sa == lowest && sb == Int128(-1))) {
+        const Int128 q = sa / sb, r = sa % sb;
+        const UInt128 size_r = UInt128(r < Int128(0) ? -r : r), size_b = UInt128(sb < Int128(0) ? -sb : sb);
+        check(same(q * sb + r, wa) && (r == Int128(0) || (r < Int128(0)) == (sa < Int128(0))) && size_r < size_b,
+              "signed / and %", a.low, a.high);
+        Int128 f = sa;
+        f /= sb;
+        check(f == q, "signed /=", a.low, a.high);
+        f = sa;
+        f %= sb;
+        check(f == r, "signed %=", a.low, a.high);
+    }
+    if (signed_low != 0 && !(sa == lowest && signed_low == -1))
+        check(sa / signed_low == sa / Int128(signed_low) && sa % signed_low == sa % Int128(signed_low),
+              "signed / int64", a.low, a.high);
 #ifdef __SIZEOF_INT128__
     const NativeU na = native_unsigned(a.low, a.high), nb = native_unsigned(b.low, b.high);
     const NativeS ma = native_signed(a.low, a.high), mb = native_signed(b.low, b.high);
@@ -367,6 +386,8 @@ void binary_cases(Operand a, Operand b) {
     check(same(sa + sb, static_cast<NativeS>(static_cast<NativeU>(ma) + static_cast<NativeU>(mb))), "signed +, native", a.low, a.high);
     check(same(sa - sb, static_cast<NativeS>(static_cast<NativeU>(ma) - static_cast<NativeU>(mb))), "signed -, native", a.low, a.high);
     check(same(sa * sb, static_cast<NativeS>(static_cast<NativeU>(ma) * static_cast<NativeU>(mb))), "signed *, native", a.low, a.high);
+    if (mb != 0 && !(sa == lowest && mb == -1))
+        check(same(sa / sb, ma / mb) && same(sa % sb, ma % mb), "signed / and %, native", a.low, a.high);
     // Where the product fits, the signed native product itself.
     if (a.high == 0 && a.low < (std::uint64_t{1} << 62) && b.high == 0 && b.low < (std::uint64_t{1} << 62))
         check(same(sa * sb, ma * mb), "signed * in range, native", a.low, a.high);
