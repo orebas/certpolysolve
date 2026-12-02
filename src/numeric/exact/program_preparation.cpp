@@ -6,7 +6,7 @@
 // The stages of prepare_program, in order. The program must have an output and at most exact_operations nodes. The top
 // coefficients decide the degree and the leading coefficient (top_of_program, at widths up to top_width_limit), or
 // refuse: the zero polynomial, leading terms that cancel past the widest series, a constant over the exact storage
-// budget; a nonzero constant is ready with degree 0. For degree 1 or more: the modular verdict
+// budget, a degree past 2^63 - 1; a nonzero constant is ready with degree 0. For degree 1 or more: the modular verdict
 // (modular_squarefree_image: priced first by modular_cost against exact_operations and temporary_bytes, then at most
 // squarefree_tests tests over the first modular_prime_limit primes from gaussian_prime, skipping a prime that divides a
 // denominator or the leading coefficient; square-free when the image is coprime to its derivative, and never a proof of
@@ -38,6 +38,7 @@
 #include <flint/mag.h>
 #include <flint/nmod_poly.h>
 #include <bit>
+#include <limits>
 #include <stdexcept>
 
 namespace certpolysolve::detail {
@@ -329,7 +330,7 @@ bool program_monomial(const Program &program, uint64_t degree, const GaussianRat
     return mag_cmp(left.value(), right.value()) < 0;
 }
 
-uint64_t program_zero_order(const Program &program, uint64_t degree) {
+uint64_t program_zero_order(const Program &program, uint64_t degree, const cps_options &options) {
     if (!degree) return 0;
     DenominatorBits denominators;
     const uint64_t d = run_program(program, denominators);
@@ -337,10 +338,16 @@ uint64_t program_zero_order(const Program &program, uint64_t degree) {
     Magnitude smallest; // 2^-D: no nonzero coefficient is smaller
     mag_one(smallest.value());
     mag_mul_2exp_si(smallest.value(), smallest.value(), -static_cast<slong>(d));
+    bool first = true;
     for (size_t width = 1;; width = static_cast<size_t>(std::min<uint64_t>(2 * width, degree))) {
         if (width > top_width_limit) return 0;
         auto ceiling = static_cast<slong>(2 * (d + 64));
         for (slong precision = 64;; precision = std::min<slong>(2 * precision, ceiling)) {
+            // Polled before every run but the first (the common case's only one): each runs the whole program over
+            // `width` series coefficients at `precision` bits, up to 64 and 2^20, and a cancellation is not held up
+            // by them. Cancelled: no claim, and the caller's next poll ends the solve.
+            if (!first && options.cancelled()) return 0;
+            first = false;
             LowSeries arithmetic(width, precision);
             const auto low = run_program(program, arithmetic);
             bool undecided = false;
@@ -392,6 +399,11 @@ ProgramPreparation prepare_program(const Program &program, const cps_options &op
                           std::to_string(top_width_limit - 1) + " coefficients)");
     case ProgramTop::Verdict::Determined: break;
     }
+    // A result publishes its degree as an int64_t (cps_result_degree), so a proved degree past 2^63 - 1 has no value
+    // there: the overflow the top series refuses at 2^64 - 1 (TopArithmetic::multiply), refused the same way. Only the
+    // output's degree is bounded: a program whose degree falls to 2^63 - 1 or below by cancellation is ready.
+    if (top.degree > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return refuse(ProgramPreparation::Refusal::ConstantStorage, "program degree overflows");
     out.degree = top.degree;
     out.top_width = top.width;
     out.leading = std::move(top.leading);
@@ -401,7 +413,7 @@ ProgramPreparation prepare_program(const Program &program, const cps_options &op
     // proves a monomial too when it is the degree (a majorant too loose for program_monomial: (x + 1) - 1).
     out.monomial = program_monomial(program, out.degree, out.leading);
     if (!out.monomial) {
-        out.zero_order = program_zero_order(program, out.degree);
+        out.zero_order = program_zero_order(program, out.degree, options);
         if (out.zero_order == out.degree) {
             out.monomial = true;
             out.zero_order = 0;

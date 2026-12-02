@@ -93,6 +93,9 @@ class PiecewiseRootState {
     // goal completes with a counted disk; a cancelled call returns them as
     // they are).
     size_t certified_regions() const;
+    // Owned disjoint source proofs: current regions, newest retained regions,
+    // then active ownership proofs. No candidate or current-goal claim enters.
+    std::vector<Root> retained_certificates() const;
 };
 
 // Private experimental method. A callback streams one ring's owned models,

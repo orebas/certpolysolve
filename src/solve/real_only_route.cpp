@@ -165,6 +165,10 @@ struct RealOnlyRoute::Impl {
         }
         result.progress.work_units_this_call = units;
         superseded.add_to(result);
+        // The route's solves at doubled accuracy share one iteration budget (a refinement gets what is left), so the
+        // route counts as one solve under it: its count is the route's sweeps (cps_statistics.solve_sweeps).
+        if (route_sweeps)
+            result.progress.solve_sweeps = std::max(result.progress.solve_sweeps, *route_sweeps - origin);
         if (solves > 1)
             result.diagnostics =
                 "refined by " + std::to_string(solves) + " fresh solves at doubled accuracy; " + result.diagnostics;

@@ -1,8 +1,11 @@
-// The iteration budget of a solve (Options::iteration_budget): at most N
-// sweeps of the simultaneous iterations, counted by
-// Result::statistics().sweeps; a spent budget returns the last certified
-// cover with CPS_WORK_LIMIT and CPS_STOP_ITERATION_BUDGET; zero sets no limit and
-// a budget the solve never reaches changes nothing. (Until 18 October 2026 a
+// The iteration budget (Options::iteration_budget): at most N sweeps of the
+// simultaneous iterations in each solve of the classical or secular method
+// (since 2 December 2026; a call of several solves may make more in all),
+// the most one solve made being Result::statistics().solve_sweeps; a spent
+// budget returns the last certified cover with CPS_WORK_LIMIT and
+// CPS_STOP_ITERATION_BUDGET; zero sets no limit and a budget the solve never
+// reaches changes nothing. Each call here makes one solve, so its sweeps are
+// that solve's. (Until 18 October 2026 a
 // session's next call resumed with a fresh budget; the 0.5 API has one-shot
 // solves only.) Checked through the public API on every method that
 // sweeps the input (classical, secular, Auto), and on the piecewise method,
@@ -91,13 +94,14 @@ int main() {
             require(!stopped.goal_met() && cps_result_termination(stopped.get()) == CPS_WORK_LIMIT &&
                         cps_result_stop_reason(stopped.get()) == CPS_STOP_ITERATION_BUDGET,
                     "a spent iteration budget was not reported as CPS_WORK_LIMIT / CPS_STOP_ITERATION_BUDGET");
-            require(stopped.statistics().sweeps == budget,
+            require(stopped.statistics().sweeps == budget && stopped.statistics().solve_sweeps == budget,
                     "a call under an iteration budget did not make exactly the sweeps the budget allows");
             check_cover(stopped, roots, "a region returned at the iteration budget has a wrong count");
 
             // A budget the solve never reaches changes nothing.
             const auto generous = certpolysolve::solve(input, query(method, needed + 1));
             require(generous.goal_met() && generous.statistics().sweeps == needed &&
+                        unlimited.statistics().solve_sweeps == needed && generous.statistics().solve_sweeps == needed &&
                         signature(generous) == signature(unlimited),
                     "an iteration budget above the solve's own sweeps changed the solve");
             // One sweep short: the call makes no more than that (it stops

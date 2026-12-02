@@ -2,9 +2,14 @@
 // the branch cut; their images exhaust the preimages with counts preserved.
 // Callers merge any overlapping images before publishing the complete cover.
 #include "certify/power_cover.hpp"
+#include "core/resource_limits.hpp"
 
 namespace certpolysolve::detail {
 bool lift_power_cover(std::vector<Root> &out, std::span<const Root> reduced, ulong power, slong precision) {
+    // A precision FLINT cannot use (its guard bits would wrap it negative) is refused: a lift that fails leaves the
+    // caller's stop, where FLINT crashed (29 November 2026). No number at such a precision fits in memory.
+    if (precision > resources::flint_precision_max)
+        return false;
     if (power < 2) {
         out.assign(reduced.begin(), reduced.end());
         return true;

@@ -385,10 +385,38 @@ void bounded_state_cannot_escape_into_independent_fork() {
 #endif
 } // namespace
 
+// A pair 2^-200 apart beside four other roots, in the complete phase (code review of 22 November 2026, S2). Isolating
+// the pair needs about 512 bits; a 53-bit counted region around both needs 256. Under the counted goal a cap that stops
+// isolation must not stop the solve: it ends with one count-two region. Where the cap allows isolation, a counted
+// caller still gets the individual roots and the same work as before. The accuracy goal, which needs the pair apart,
+// stops honestly at the cap.
+void tight_pair_under_a_cap() {
+    const Rational one(1);
+    const std::vector<Complex> roots{{one}, {one + reference::power2(-200)}, {Rational(3)}, {Rational(-2)},
+                                     {Rational(0), Rational(2)}, {Rational(0), Rational(-2)}};
+    for (const uint64_t cap : {uint64_t(256), uint64_t(4096)})
+        for (const auto goal : {CPS_ROOT_APPROXIMATION, CPS_ROOT_ACCURACY}) {
+            Observed observed;
+            auto opts = options(goal);
+            opts.max_work_bits = cap;
+            const auto done = solve(roots, opts, policy(observed, 0));
+            const bool isolable = cap >= 512;
+            if (goal == CPS_ROOT_APPROXIMATION || isolable) {
+                check_published(done.result, roots, true, goal);
+                require(done.result.roots.size() == (isolable ? roots.size() : roots.size() - 1),
+                        "tight pair: the counted solve did not give the regions the cap allows");
+            } else
+                require(!done.result.goal_met && done.result.termination == CPS_PRECISION_LIMIT &&
+                            done.result.progress.stop_reason == CPS_STOP_PRECISION,
+                        "tight pair: the accuracy goal under the cap did not stop at the precision limit");
+        }
+}
+
 int main() {
     certpolysolve::ThreadScope lifetime;
     try {
         immediate_entry();
+        tight_pair_under_a_cap();
         bounded_prefix_without_event();
         caller_limits();
         borrowed_budget_does_not_renew();

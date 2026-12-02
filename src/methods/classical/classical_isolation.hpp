@@ -43,6 +43,9 @@ struct CandidateState {
     bool newton_attempted = false;
     ComplexBall unresolved_center;
     slong unresolved_count = 0;
+    // log2 of an upper bound of the unresolved approximations' distance from their centre; -infinity where they
+    // coincide. The solver's later centring keeps its centre to that scale (heuristics::recenter_spread_bits).
+    double unresolved_spread_log2 = -std::numeric_limits<double>::infinity();
     std::vector<uint8_t> inactive;
     uint64_t last_goal_bits = 0;
     unsigned candidate_attempts = 0;

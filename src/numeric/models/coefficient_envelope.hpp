@@ -50,6 +50,38 @@ class CoefficientEnvelope {
         }
         hull_.push_back({j, height});
     }
+    // The hull vertex whose term is largest at log2 radius x, the lowest such vertex on a tie: a concave envelope
+    // has a unimodal support function, and exact comparisons of dyadic log bounds locate its maximum in
+    // O(log degree) operations.
+    size_t peak(const arf_t x) const {
+        Float difference;
+        size_t a = 0, b = hull_.size() - 1;
+        while (a < b) {
+            const size_t mid = a + (b - a) / 2;
+            const auto u = hull_[mid], v = hull_[mid + 1];
+            arf_mul_si(difference.value(), x, v.index - u.index, ARF_PREC_EXACT, ARF_RND_NEAR);
+            arf_add_si(difference.value(), difference.value(), v.height - u.height, ARF_PREC_EXACT, ARF_RND_NEAR);
+            if (arf_sgn(difference.value()) > 0)
+                a = mid + 1;
+            else
+                b = mid;
+        }
+        return a;
+    }
+    // The envelope's height at index j: a vertex's, or the chord's between the vertices about j.
+    void height_at(arb_t height, slong j) const {
+        auto it =
+            std::lower_bound(hull_.begin(), hull_.end(), j, [](Vertex v, slong i) { return v.index < i; });
+        if (it->index == j)
+            arb_set_si(height, it->height);
+        else {
+            const auto u = *(it - 1), v = *it;
+            arb_set_si(height, v.height - u.height);
+            arb_mul_si(height, height, j - u.index, 96);
+            arb_div_si(height, height, v.index - u.index, 96);
+            arb_add_si(height, height, u.height, 96);
+        }
+    }
 
   public:
     explicit CoefficientEnvelope(const acb_poly_t p) {
@@ -118,9 +150,8 @@ class CoefficientEnvelope {
         }
         return {std::floor(inner) - 2, std::ceil(outer) + 2};
     }
-    // Bound sum_{j=lo}^hi |a_j| r^(j-shift), without scanning coefficients.
-    // A concave envelope has a unimodal support function. Exact comparisons
-    // of dyadic log bounds locate its maximum in O(log degree) operations.
+    // Bound sum_{j=lo}^hi |a_j| r^(j-shift), without scanning coefficients: the number of terms times the
+    // largest envelope term (peak).
     void bound(arb_t out, slong lo, slong hi, const arb_t r, slong shift, slong scale) const {
         arb_zero(out);
         if (lo > hi)
@@ -130,7 +161,7 @@ class CoefficientEnvelope {
             return;
         }
         RealBall log, log_two, height, exponent;
-        Float x, difference, maximum;
+        Float x, maximum;
         arb_log(log.value(), r, 96);
         arb_const_log2(log_two.value(), 96);
         arb_div(log.value(), log.value(), log_two.value(), 96);
@@ -145,29 +176,8 @@ class CoefficientEnvelope {
             arb_add(out, left.value(), right.value(), 96);
             return;
         }
-        size_t a = 0, b = hull_.size() - 1;
-        while (a < b) {
-            const size_t mid = a + (b - a) / 2;
-            const auto u = hull_[mid], v = hull_[mid + 1];
-            arf_mul_si(difference.value(), x.value(), v.index - u.index, ARF_PREC_EXACT, ARF_RND_NEAR);
-            arf_add_si(difference.value(), difference.value(), v.height - u.height, ARF_PREC_EXACT, ARF_RND_NEAR);
-            if (arf_sgn(difference.value()) > 0)
-                a = mid + 1;
-            else
-                b = mid;
-        }
-        const slong j = std::clamp(hull_[a].index, lo, hi);
-        auto it =
-            std::lower_bound(hull_.begin(), hull_.end(), j, [](Vertex v, slong i) { return v.index < i; });
-        if (it->index == j)
-            arb_set_si(height.value(), it->height);
-        else {
-            const auto u = *(it - 1), v = *it;
-            arb_set_si(height.value(), v.height - u.height);
-            arb_mul_si(height.value(), height.value(), j - u.index, 96);
-            arb_div_si(height.value(), height.value(), v.index - u.index, 96);
-            arb_add_si(height.value(), height.value(), u.height, 96);
-        }
+        const slong j = std::clamp(hull_[peak(x.value())].index, lo, hi);
+        height_at(height.value(), j);
         arb_set_arf(exponent.value(), x.value());
         arb_mul_si(exponent.value(), exponent.value(), j - shift, 96);
         arb_add(exponent.value(), exponent.value(), height.value(), 96);
@@ -178,6 +188,84 @@ class CoefficientEnvelope {
         arb_one(out);
         arb_mul_2exp_fmpz(out, out, e.value());
         arb_mul_si(out, out, hi - lo + 1, 96);
+    }
+    // For lo <= shift <= hi and 0 < inner <= outer: (hi - lo + 1) 2^-scale times a power of two that is at most
+    // g(r) = max_{lo <= j <= hi} 2^(h_j) r^(j - shift), h the envelope's heights, for every r in [inner, outer].
+    // So it is at most the envelope's bound of the band lo..hi over r^shift at every radius of the interval, where
+    // bound() is one of its values rounded up. log2 g is convex in x = log2 r (a maximum of lines of slope j - shift):
+    // if the largest term at inner has index >= shift, g does not decrease from there and its least value is
+    // g(inner); if the largest at outer has index <= shift, it is g(outer); otherwise it is at least the term
+    // j = shift itself, 2^(h_shift), at every radius. (A tie is the lowest index, which errs to the third case.)
+    void least_bound(arb_t out, slong lo, slong hi, const arb_t inner, const arb_t outer, slong shift,
+                     slong scale) const {
+        if (lo > shift || shift > hi || !arb_is_positive(inner)) {
+            arb_zero(out);
+            return;
+        }
+        RealBall log, log_two, height, exponent;
+        Float x, least;
+        arb_const_log2(log_two.value(), 96);
+        arb_log(log.value(), inner, 96);
+        arb_div(log.value(), log.value(), log_two.value(), 96);
+        arb_get_lbound_arf(x.value(), log.value(), 96);
+        slong j = std::clamp(hull_[peak(x.value())].index, lo, hi);
+        if (j < shift) {
+            arb_log(log.value(), outer, 96);
+            arb_div(log.value(), log.value(), log_two.value(), 96);
+            arb_get_ubound_arf(x.value(), log.value(), 96);
+            j = std::clamp(hull_[peak(x.value())].index, lo, hi);
+            if (j > shift) {
+                j = shift;
+                arf_zero(x.value());
+            }
+        }
+        height_at(height.value(), j);
+        arb_set_arf(exponent.value(), x.value());
+        arb_mul_si(exponent.value(), exponent.value(), j - shift, 96);
+        arb_add(exponent.value(), exponent.value(), height.value(), 96);
+        arb_sub_si(exponent.value(), exponent.value(), scale, 96);
+        arb_get_lbound_arf(least.value(), exponent.value(), 96);
+        Integer e;
+        arf_get_fmpz(e.value(), least.value(), ARF_RND_FLOOR);
+        arb_one(out);
+        arb_mul_2exp_fmpz(out, out, e.value());
+        arb_mul_si(out, out, hi - lo + 1, 96);
+    }
+    // The middle (rounded down) of the indices lo..hi whose envelope term at radius r is within `margin` bits of the
+    // largest of them: by concavity an interval of indices about the largest. Comparisons are of 96-bit midpoints,
+    // the same on every machine; it chooses an index and proves nothing.
+    slong middle_of_largest(slong lo, slong hi, const arb_t r, slong margin) const {
+        RealBall log, log_two, height, value, threshold;
+        Float x;
+        arb_log(log.value(), r, 96);
+        arb_const_log2(log_two.value(), 96);
+        arb_div(log.value(), log.value(), log_two.value(), 96);
+        arf_set(x.value(), arb_midref(log.value()));
+        const auto term = [&](arb_t out, slong j) { // h_j + j x
+            height_at(height.value(), j);
+            arb_set_arf(out, x.value());
+            arb_mul_si(out, out, j, 96);
+            arb_add(out, out, height.value(), 96);
+        };
+        const slong top = std::clamp(hull_[peak(x.value())].index, lo, hi);
+        term(threshold.value(), top);
+        arb_sub_si(threshold.value(), threshold.value(), margin, 96);
+        const auto within = [&](slong j) {
+            term(value.value(), j);
+            return arf_cmp(arb_midref(value.value()), arb_midref(threshold.value())) >= 0;
+        };
+        slong first = top, last = top; // the terms within the margin are first..last
+        for (slong a = lo, b = top; a < b;) { // the least j in lo..top within it
+            const slong mid = a + (b - a) / 2;
+            if (within(mid)) first = b = mid;
+            else a = mid + 1;
+        }
+        for (slong a = top, b = hi; a < b;) { // the greatest j in top..hi within it
+            const slong mid = a + (b - a + 1) / 2;
+            if (within(mid)) last = a = mid;
+            else b = mid - 1;
+        }
+        return first + (last - first) / 2;
     }
 };
 

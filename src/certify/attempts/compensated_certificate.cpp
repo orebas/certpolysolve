@@ -120,7 +120,7 @@ double upper_double(const mag_t value) {
 }
 } // namespace
 
-CompensatedCertificate::CompensatedCertificate(const acb_poly_t polynomial) {
+CompensatedCertificate::CompensatedCertificate(const acb_poly_t polynomial, mag_srcptr omitted) {
     const slong n = acb_poly_degree(polynomial);
     if (n < 1 || n > largest_degree)
         return;
@@ -203,6 +203,18 @@ CompensatedCertificate::CompensatedCertificate(const acb_poly_t polynomial) {
     }
     errors_ = carried;
     real_ = real;
+    if (omitted && !mag_is_zero(omitted)) {
+        // In the coefficients' unit, from above. It is an error the value carries at every point, so may_certify's
+        // test runs as for a coefficient's.
+        if (mag_is_inf(omitted))
+            return;
+        Magnitude scaled;
+        mag_mul_2exp_si(scaled.value(), omitted, -static_cast<slong>(scale_));
+        omitted_ = upper_double(scaled.value());
+        if (!std::isfinite(omitted_))
+            return;
+        errors_ = true;
+    }
     error_.resize(terms.size());
     for (size_t k = 0; k < terms.size(); ++k)
         error_[k] = terms[k].error;
@@ -223,8 +235,12 @@ bool CompensatedCertificate::begin_evaluation(CompensatedEvaluation &out) const 
     // normal range can grow on its way to the result. Nothing else is admitted or refused here: an overflow anywhere
     // below leaves a value or a bound non-finite, and the tier declines.
     const double amplification = modulus >= 1 ? power_up(modulus, n) : 1;
-    if (!std::isfinite(amplification))
+    if (!std::isfinite(amplification)) {
+        // Retain the cause in the paid look-ahead. No evaluated value or
+        // derivative is published for this point.
+        out.amplification = amplification;
         return false;
+    }
     out.modulus = modulus;
     out.amplification = amplification;
     return true;
@@ -261,6 +277,12 @@ void CompensatedCertificate::finish_evaluation(CompensatedEvaluation &out, const
         mul_up(17.0 * static_cast<double>(n) * static_cast<double>(n + 1) * smallest_subnormal, amplification);
     out.value_error = add_up(
         add_up(mul_up(gamma_bound(4 * n + 5), inflated(terms, depth)), inflated(errors, depth)), allowance);
+    // A function E left out of the polynomial (the constructor's `omitted`): prove's test compares f = g + E with the
+    // line l on a circle, where |f(z) - l(z)| <= |g(z) - l(z)| + |E(z)|; the first term is bounded from this value
+    // error, the slope's and the bound on |g''| as before, and the second by `omitted` on the disks the test uses.
+    // So the bound on |E| is carried here, with the value's error, and every use of that error holds it.
+    if (omitted_ > 0)
+        out.value_error = add_up(out.value_error, omitted_);
     out.slope_error = add_up(add_up(add_up(inflated(terms_slope, depth),
                                            mul_up(gamma_bound(4 * n + 1), inflated(values, depth))),
                                     inflated(errors_slope, depth)),
@@ -394,9 +416,7 @@ namespace {
 // Whether what evaluate_ahead made stands for the binary64 point (xr, xi) at `precision`: made for this very point
 // (the same bits) and this precision.
 bool made_for(const CompensatedAhead *ahead, double xr, double xi, slong precision) {
-    return ahead && ahead->state != CompensatedAhead::State::None && ahead->precision == precision &&
-           std::bit_cast<uint64_t>(ahead->x_re) == std::bit_cast<uint64_t>(xr) &&
-           std::bit_cast<uint64_t>(ahead->x_im) == std::bit_cast<uint64_t>(xi);
+    return ahead && ahead->made_for(xr, xi, precision);
 }
 } // namespace
 
@@ -581,8 +601,10 @@ bool CompensatedCertificate::may_certify_finish(double X, double amplification, 
     const double far =
         K0 > 0 ? mul_up(mul_up(8 * c, c), inflated(U / K0, 1)) : std::numeric_limits<double>::infinity();
     const double R = std::max(near, far);
-    // The value's bound holds S and, added after it, the same allowance for absolute errors below the normal range.
-    return !(std::max(S, allowance) >= mul_up(2 * R, U));
+    // The value's bound holds S and, added after it, the same allowance for absolute errors below the normal range;
+    // with a function left out, its bound as well (finish_evaluation).
+    const double held = omitted_ > 0 ? add_up(S, omitted_) : S;
+    return !(std::max(held, allowance) >= mul_up(2 * R, U));
 }
 
 bool CompensatedCertificate::may_certify(double xr, double xi, const cps_options &options) const {
@@ -817,7 +839,7 @@ bool CompensatedCertificate::prove(Root &root, double xr, double xi, const cps_o
     return g.ok && finish_proof(root, e, g, second_derivative_bound(e.modulus, g.reach_out), options, precision, retry);
 }
 
-bool CompensatedCertificate::refine(acb_ptr points, int64_t n, const std::vector<int64_t> &moving, int64_t goal_bits,
+bool CompensatedCertificate::refine(acb_ptr points, int64_t n, const std::vector<slong> &moving, int64_t goal_bits,
                                     uint64_t &evaluated, unsigned max_steps) const {
     using DD = machine::DoubleDouble;
     using Z = machine::Complex<DD>;

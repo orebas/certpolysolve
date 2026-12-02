@@ -7,7 +7,8 @@
 // ball of 10^e. expanded_storage_bits adds |e| bits for radix 2 and 4|e| for radix 10 (4 >= log2 10) to the
 // significand's; compact_expansion_fits admits a coefficient list whose summed expanded size exceeds the storage it owns
 // (owned_storage_bits) by at most the caller's allowance for each nonzero number (expansion_fits); Number::rational_with_budget expands a value only when that size fits the caller's running
-// balance, which it charges, and, with allow_exponent_expansion false, its owned storage too; else it returns false.
+// balance, which it charges, and, with allow_exponent_expansion false, its owned storage too, and never past the
+// integers GMP can hold (resources::representable_integer_bits); else it returns false.
 //
 // State: none.
 // Entry points: Number::Number from c_api.cpp, program.cpp and piecewise_proposals.*; from_double from c_api.cpp;
@@ -66,6 +67,10 @@ Number::Number(std::string_view source) {
         const auto dot = mantissa.find('.');
         std::string digits(mantissa);
         if (dot != mantissa.npos) {
+            // The fraction is digits only: the sign stands before the mantissa (".-2" is no number).
+            const auto fraction = mantissa.substr(dot + 1);
+            if (!std::all_of(fraction.begin(), fraction.end(), digit))
+                throw std::invalid_argument("invalid decimal: " + std::string(mantissa.substr(0, 80)));
             const auto fractional_digits = mantissa.size() - dot - 1;
             digits.erase(dot, 1);
             fmpz_sub_ui(exponent.value(), exponent.value(), static_cast<ulong>(fractional_digits));
@@ -135,9 +140,13 @@ bool Number::rational_with_budget(fmpq_t result, uint64_t& remaining_bits,
                                   bool allow_exponent_expansion) const {
     if (zero()) { fmpq_zero(result); return true; }
     const auto expanded = expanded_storage_bits();
+    // Whatever the budget, never an expansion no GMP integer holds (resources::representable_integer_bits): forming one
+    // ends the process inside GMP (10^(10^12) raised SIGFPE from fmpz_ui_pow_ui). The estimate bounds the integer the
+    // expansion forms, the significand's numerator or denominator times radix^|e|: 4 bits per power of ten exceeds
+    // log2 10, and GMP's allocation for 10^e (measured: 1.007 times its size) stays below it.
     if (expanded == UINT64_MAX || expanded > remaining_bits ||
         (!allow_exponent_expansion && expanded > owned_storage_bits()) ||
-        expanded / CHAR_BIT > static_cast<uint64_t>(WORD_MAX)) return false;
+        expanded > resources::representable_integer_bits) return false;
     Integer magnitude;
     fmpz_abs(magnitude.value(), exponent.value());
     if (!fmpz_abs_fits_ui(magnitude.value())) return false;

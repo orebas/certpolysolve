@@ -426,7 +426,9 @@ DiskCount pellet_count(const acb_poly_t polynomial, const acb_t center, const ar
                             rotation * operation_weight(precision), precision);
             quote.observe(context->research_service_policy, precision);
         } else
-            context->metered += block_taylor_shift_operations(polynomial, precision);
+            // The rotation and the shift, as admitted above: until 2 December 2026 the rotation's degree + 1
+            // products were admitted and not charged (the code review's N5.7).
+            context->metered += cost;
     }
     const auto retried = count_shifted(rotated.value(), radius, precision, max_graeffe, expected, context,
                                        ready ? resumed->step : 0, ready, ready && resumed->width_limited,

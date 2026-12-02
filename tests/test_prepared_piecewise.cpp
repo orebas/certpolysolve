@@ -5,9 +5,11 @@
 #include "numeric/exact/exact_preprocessing.hpp"
 #include "core/heuristics.hpp"
 #include "methods/piecewise/piecewise_roots.hpp"
+#include <bit>
 #include <chrono>
 #include <vector>
 #include <numbers>
+#include <string_view>
 #include <cmath>
 #include <iostream>
 #include <thread>
@@ -131,27 +133,70 @@ static void decisions_do_not_read_the_clock() {
     require(solve(std::chrono::milliseconds(100)) == idle, "a slow observer changed piecewise's decisions");
     require(solve(std::chrono::milliseconds(0)) == idle, "two identical piecewise solves differ");
 }
+// The precision of a rung (piecewise_rung_precision): the ladder's 2 x model bits + goal bits + 64, and for the
+// first rung alone, where that is fewer bits, the fewest whole words that leave the first rung's guard. Its values
+// at the goals that the rule changes and leaves, and on a grid: a later rung is the ladder's; the first rung has
+// never more bits than the ladder's (above the floor of 128), never less than its guard, a whole number of words
+// wherever it differs, and it differs exactly where the goal's bits modulo 64 are from 33 to 56.
+static void the_rungs_precision() {
+    const auto rung = [](uint64_t goal, slong model) { return d::piecewise_rung_precision(goal, model); };
+    require(d::piecewise_initial_model_bits == 16, "the first rung is not of 16 model bits: the values below are for 16");
+    require(rung(53, 16) == 128 && rung(53, 32) == 181 && rung(53, 64) == 245 && rung(53, 128) == 373,
+            "at a 53-bit goal the first rung is not two words, or a later rung is not the ladder's");
+    require(rung(100, 16) == 192 && rung(100, 32) == 228 && rung(20, 16) == 128 && rung(20, 32) == 148 &&
+            rung(20, 64) == 212 && rung(84, 16) == 180 && rung(84, 32) == 212 && rung(64, 16) == 160 &&
+            rung(16, 16) == 128 && rung(56, 16) == 128 && rung(57, 16) == 153 && rung(33, 16) == 128 && rung(32, 16) == 128,
+            "the rule's values at other goals are not what its statement gives");
+    require(d::piecewise_start_precision(53) == rung(53, d::piecewise_initial_model_bits),
+            "the state's first precision is not the first rung's");
+    for (uint64_t goal = 2; goal <= 700; ++goal)
+        for (const slong model : {16, 32, 64, 128, 256, 512, 1024}) {
+            const slong carried = 2 * model + static_cast<slong>(goal);
+            const slong ladder = std::max<slong>(128, carried + d::piecewise_guard_bits);
+            const slong precision = rung(goal, model);
+            if (model != d::piecewise_initial_model_bits) {
+                require(precision == ladder, "a later rung is not the ladder's");
+                continue;
+            }
+            require(precision >= 128 && precision <= ladder, "the first rung has more bits than the ladder gave it");
+            require(precision >= carried + d::piecewise_first_guard_bits, "the first rung leaves less than its guard");
+            require(precision == ladder || precision % 64 == 0, "a first rung below the ladder's is not whole words");
+            const uint64_t residue = goal % 64;
+            require((precision < ladder) == (goal > 32 && residue >= 33 && residue <= 56),
+                    "the first rung is shorter than the ladder's at a goal outside 33 to 56 modulo 64, or not shorter inside");
+        }
+}
 // The precision ladder's last rung is the cap (queue item 3.2). Twenty integer
-// roots under a 160-bit cap: the ladder's base rung for 53 bits is 149, the
+// roots under a 160-bit cap: the ladder's base rung for 53 bits is 128, the
 // next rung (181) would pass the cap, so the solve used to stop for precision
-// at 149 bits; the rung is now cut to the cap, where the solve finishes. The
-// regime exit is off so piecewise finishes by itself.
+// at the base rung; the rung is now cut to the cap, where the solve finishes. The
+// regime exit is off so piecewise finishes by itself, and so is the finisher's compensated tier, which proves these
+// roots on the input at the base rung (the solve then ends there and never meets the cap), and so is the cluster
+// recipe of 23 November 2026 (the models at the search's places, the smaller rectangle, the polygon starts), with
+// which the solve also ends at the base rung (checked last).
 static void ladder_ends_at_the_cap() {
     std::vector<Complex> known;
     for (int k = 1; k <= 20; ++k) known.emplace_back(k);
     const auto input = reference::input(from_roots(known));
     auto config = d::maintained_piecewise_config();
     config.regime_exit = false;
+    config.finisher_binary64 = false;
+    const auto with_clusters = config;
+    config.cluster_places = config.finisher_smaller_rectangle = config.search_polygon_starts = false;
     cps_options options;
     options.goal = CPS_ROOT_APPROXIMATION;
     options.bits = 53;
     options.max_work_bits = 160;
     options.work_units = 100000;
-    require(d::piecewise_start_precision(options.bits) == 149, "the ladder's base rung for 53 bits is not 149");
+    require(d::piecewise_start_precision(options.bits) == 128, "the ladder's base rung for 53 bits is not 128");
     d::PiecewiseRootStatistics statistics;
     const auto result = d::solve_prepared_piecewise_roots(certpolysolve::detail::dense(*input.get()), options, statistics, config);
     require(result.goal_met && result.work_bits == 160,
             "the ladder did not reach the 160-bit cap, or did not finish there");
+    d::PiecewiseRootStatistics clustered;
+    const auto early = d::solve_prepared_piecewise_roots(certpolysolve::detail::dense(*input.get()), options, clustered,
+                                                         with_clusters);
+    require(early.goal_met && early.work_bits == 128, "with the cluster recipe the solve did not end at the base rung");
 }
 // Auto's exit (PiecewiseRootConfig::regime_exit_estimate): where the selector
 // chose piecewise by its estimate, the state leaves once its counted work
@@ -229,9 +274,12 @@ static void seeds_are_tried_before_a_recovery() {
     options.bits = 53;
     options.max_work_bits = 65536;
     options.work_units = 100000;
+    // The cluster recipe of 23 November 2026 is off here: with it the round finishes the roots the seeds would, and
+    // no recovery falls due (the maintained recipe's own solve is checked last).
     const auto solve = [&](bool seeds_first, d::PiecewiseRootStatistics &statistics) {
         auto config = d::maintained_piecewise_config();
         config.seeds_before_recovery = seeds_first;
+        config.cluster_places = config.finisher_smaller_rectangle = config.search_polygon_starts = false;
         return d::solve_prepared_piecewise_roots(input, options, statistics, config);
     };
     d::PiecewiseRootStatistics before, now;
@@ -241,6 +289,10 @@ static void seeds_are_tried_before_a_recovery() {
     const auto seeded = solve(true, now);
     require(seeded.goal_met && seeded.roots.size() == 64, "the seeds did not finish the solve");
     require(now.deflation_seeds && now.recovery_rounds == 0, "a recovery round ran before the seeds were tried");
+    d::PiecewiseRootStatistics maintained;
+    const auto as_maintained = d::solve_prepared_piecewise_roots(input, options, maintained, d::maintained_piecewise_config());
+    require(as_maintained.goal_met && as_maintained.roots.size() == 64 && maintained.recovery_rounds == 0,
+            "the maintained recipe did not solve the Swinnerton-Dyer fixture without a recovery round");
 }
 // The certificate attempt before piecewise (PiecewiseRootConfig::
 // certificate_attempt): the global recipes' first step, made once by the
@@ -376,6 +428,141 @@ static void attempt_before_piecewise() {
     }
 }
 
+static void completed_partition_survives_a_limited_query() {
+    auto known = two_circles();
+    const auto input = reference::input(from_roots(known));
+    auto config = d::maintained_piecewise_config();
+    config.certificate_attempt = true;
+    d::PreparedPiecewiseState state(d::dense(*input.get()), config);
+    cps_options ordinary;
+    ordinary.goal = CPS_ROOT_APPROXIMATION;
+    const auto first = state.advance(ordinary);
+    require(first.goal_met && first.roots.size() == known.size(), "expected an initial singleton partition");
+    check_planted(first, known, "initial partition");
+    auto strict = ordinary;
+    strict.bits = 512;
+    strict.work_units = 1;
+    const auto limited = state.advance(strict);
+    require(limited.complete && !limited.goal_met && limited.termination == CPS_WORK_LIMIT &&
+                limited.roots.size() == first.roots.size(), "limited query replaced the previously known partition");
+    check_planted(limited, known, "limited query lost original root identities");
+    ordinary.work_units = 0;
+    const auto snapshot = state.advance(ordinary);
+    require(snapshot.goal_met && snapshot.termination == CPS_SUCCESS && snapshot.progress.work_units_this_call == 0 &&
+                snapshot.progress.pending_components == 0 && snapshot.components.size() == 1 &&
+                snapshot.components.front().state == CPS_COMPONENT_FINISHED &&
+                snapshot.components.front().certified_count == known.size(), "zero-work goal projection");
+    for (size_t i = 0; i < first.roots.size(); ++i)
+        require(acb_equal(first.roots[i].box.value(), snapshot.roots[i].box.value()) &&
+                    first.roots[i].realness == snapshot.roots[i].realness, "projected a different original root");
+    strict.cancel = [](void *) { return 1; };
+    const auto cancelled = state.advance(strict);
+    require(!cancelled.goal_met && cancelled.termination == CPS_CANCELLED &&
+                cancelled.progress.work_units_this_call == 0, "cancelled stricter query");
+    strict.cancel = nullptr;
+    const auto resumed = state.advance(strict);
+    require(resumed.termination != CPS_CANCELLED && resumed.progress.work_units_this_call == 1,
+            "old cancellation prevented stronger work from resuming");
+
+    const auto a = Rational(1) / 3, b = Rational(7) / 5;
+    const std::vector<Complex> repeated{{a}, {-a}, {a}, {-a}, {b}, {-b}};
+    const auto factored_input = reference::input(from_roots(repeated));
+    config.power_composition = true;
+    d::PreparedPiecewiseState factored(d::dense(*factored_input.get()), config);
+    cps_options factor_goal;
+    factor_goal.goal = CPS_ROOT_APPROXIMATION;
+    const auto factor_first = factored.advance(factor_goal);
+    const auto structure = factored.prepared_structure();
+    require(factor_first.goal_met && structure && structure->factors.size() > 1,
+            "expected distinct exact factors in the comparison");
+    check_planted(factor_first, repeated, "factored original multiplicities");
+    check_planted(factored.advance(strict), repeated, "stricter factor publication");
+    factor_goal.work_units = 0;
+    const auto factor_snapshot = factored.advance(factor_goal);
+    require(factor_snapshot.goal_met && !factor_snapshot.progress.work_units_this_call,
+            "factored goal snapshot");
+    check_planted(factor_snapshot, repeated, "relaxed factor publication");
+}
+
+static void cancelled_partition_check_keeps_the_previous_proof() {
+    auto known = two_circles();
+    known.emplace_back(Rational(0));  // The exact zero satisfies every accuracy request.
+    const auto input = reference::input(from_roots(known));
+    auto config = d::maintained_piecewise_config();
+    config.certificate_attempt = true;
+    struct Stop { bool armed = false; size_t remaining = 0; } stop;
+    config.observe = [&](const d::PiecewiseRootStatistics &, const char *stage) {
+        if (std::string_view(stage) == "advance-complete") stop.armed = true;
+    };
+    d::PreparedPiecewiseState state(d::dense(*input.get()), config);
+    cps_options ordinary;
+    ordinary.goal = CPS_ROOT_APPROXIMATION;
+    const auto first = state.advance(ordinary);
+    require(first.goal_met && first.roots.size() == known.size(), "expected the preliminary partition");
+
+    // The exact zero still answers a tighter question that wider boxes miss.
+    auto mixed = ordinary;
+    mixed.work_units = 0;
+    mixed.bits = 512;
+    uint64_t attained = 0;
+    for (const auto &root : first.roots)
+        if (d::meets_goal(root, mixed, static_cast<slong>(first.work_bits))) attained += root.count;
+    require(attained > 0 && attained < known.size(), "expected a mixed-width fixture");
+    auto weak = ordinary;
+    weak.work_units = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto partial = state.advance(mixed);
+        require(partial.complete && !partial.goal_met && partial.termination == CPS_WORK_LIMIT &&
+                    partial.progress.stop_reason == CPS_STOP_WORK_BUDGET && !partial.progress.work_units_this_call &&
+                    partial.progress.pending_components == 1 && partial.components.size() == 1 &&
+                    partial.components[0].state == CPS_COMPONENT_ACTIVE && partial.components[0].certified_count == attained,
+                "zero-work component retained another goal's progress");
+        const auto again = state.advance(weak);
+        require(again.goal_met && again.termination == CPS_SUCCESS && !again.progress.pending_components &&
+                    again.components[0].state == CPS_COMPONENT_FINISHED && again.components[0].certified_count == known.size(),
+                "weaker zero-work projection did not refresh the component");
+    }
+
+    // Request a sticky stop only after the numerical leaf has finished its charged step.
+    auto strict = ordinary;
+    strict.bits = 512;
+    strict.work_units = 1;
+    stop.remaining = known.size() / 2;
+    strict.cancel_data = &stop;
+    strict.cancel = [](void *p) -> int {
+        auto &s = *static_cast<Stop *>(p);
+        if (!s.armed) return 0;
+        if (s.remaining) --s.remaining;
+        return s.remaining == 0;
+    };
+    const auto interrupted = state.advance(strict);
+    require(interrupted.complete && !interrupted.goal_met && interrupted.termination == CPS_CANCELLED &&
+                interrupted.progress.stop_reason == CPS_STOP_CANCELLED && interrupted.progress.work_units_this_call == 1 &&
+                interrupted.statistics_v2.work_units == first.statistics_v2.work_units + 1 &&
+                interrupted.roots.size() == first.roots.size(), "interruption lost the complete partition or its charge");
+    check_planted(interrupted, known, "interruption lost original roots");
+    const auto relaxed = state.advance(weak);
+    require(relaxed.goal_met && relaxed.roots.size() == first.roots.size() && !relaxed.progress.work_units_this_call,
+            "relaxed snapshot after interrupted publication");
+    for (size_t i = 0; i < first.roots.size(); ++i) {
+        const auto &prior = first.roots[i];
+        for (const auto *answer : {&interrupted, &relaxed}) {
+            const auto &root = answer->roots[i];
+            require(root.count == prior.count && root.multiplicity == prior.multiplicity &&
+                        root.realness == prior.realness && root.certificate == prior.certificate,
+                    "saved source facts changed");
+            for (size_t k = 0; k < 4; ++k)
+                require(arf_equal(root.endpoints[k].value(), prior.endpoints[k].value()), "saved exact endpoint changed");
+        }
+        double x, y, u, v;
+        require(cps_result_get_approximation(&interrupted, i, &x, &y) == CPS_UNRESOLVED &&
+                    cps_result_get_approximation(&first, i, &x, &y) == CPS_OK &&
+                    cps_result_get_approximation(&relaxed, i, &u, &v) == CPS_OK &&
+                    std::bit_cast<uint64_t>(x) == std::bit_cast<uint64_t>(u) &&
+                    std::bit_cast<uint64_t>(y) == std::bit_cast<uint64_t>(v), "saved scalar getter changed");
+    }
+}
+
 // W8's S8, rule 1: overlapping covers of two factors are merged at once, as the global driver's aggregate merges.
 // The double root 1/3 and the cubic's root 2^-200 from it meet a loose tolerance as one counted cluster (count 3, no
 // multiplicity, certificate complete-factor-cover-union) without the separation rounds the old rule spent.
@@ -431,9 +618,12 @@ int main() {
     certpolysolve::ThreadScope lifetime;
     try {
         attempt_before_piecewise();
+        completed_partition_survives_a_limited_query();
+        cancelled_partition_check_keeps_the_previous_proof();
         overlapping_factors_merge_at_once();
         only_the_meeting_factor_is_tightened();
         quadratic_cancellation();
+        the_rungs_precision();
         ladder_ends_at_the_cap();
         seeds_are_tried_before_a_recovery();
         selected_route_leaves_at_the_selectors_bound();

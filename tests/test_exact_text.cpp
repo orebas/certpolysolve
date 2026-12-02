@@ -113,6 +113,23 @@ void dyadics() {
             "midpoint of 1 and 2");
     require(text([&](char *b, size_t n, size_t *l) { return cps_dyadic_width(end("1", "-1"), end("3", "0"), b, n, l); }) == "5@-1",
             "width from 1/2 to 3");
+    // An exact value whose integers no GMP integer holds (more than 2^31 - 1 limbs) is refused before it is formed;
+    // forming it ended the process inside GMP or FLINT (code review of 22 November 2026, N2): 2^(10^12) and 2^-(10^20)
+    // as fractions, the midpoint and width of 1 and 2^(10^18), and of 2^-(10^18) and 1. Below the bound the values are
+    // exact as before: 1 + 2^100000 halved has 100001 bits.
+    size_t needed = 0;
+    require(cps_dyadic_rational(end("1", "1000000000000"), nullptr, 0, &needed) == CPS_OUT_OF_RANGE &&
+                cps_dyadic_rational(end("3", "-100000000000000000000"), nullptr, 0, &needed) == CPS_OUT_OF_RANGE,
+            "a fraction no integer holds");
+    for (const auto &[a, b] : {std::pair{end("1", "0"), end("1", "1000000000000000000")},
+                               std::pair{end("-1", "-1000000000000000000"), end("1", "0")}})
+        require(cps_dyadic_midpoint(a, b, nullptr, 0, &needed) == CPS_OUT_OF_RANGE &&
+                    cps_dyadic_width(a, b, nullptr, 0, &needed) == CPS_OUT_OF_RANGE &&
+                    std::string(cps_last_error()) == "the exact value is too large to write",
+                "a midpoint or width no integer holds");
+    const auto wide_midpoint =
+        text([&](char *b, size_t n, size_t *l) { return cps_dyadic_midpoint(end("1", "0"), end("1", "100000"), b, n, l); });
+    require(wide_midpoint.size() > 30000 && wide_midpoint.ends_with("@-1"), "a 100001-bit midpoint, exact");
     // truncation: at most size bytes with the NUL, the full length reported
     char small[4] = {'x', 'x', 'x', 'x'};
     size_t length = 0;
@@ -219,6 +236,20 @@ void polynomial_reading() {
             require(part(index, which) ==
                         text([&](char *b, size_t n, size_t *l) { return cps_polynomial_get_coefficient(q, index, which, b, n, l); }),
                     "a coefficient did not round-trip");
+    // A part whose exact value no GMP integer holds (more than 2^31 - 1 limbs) is refused, not formed: 10^(10^12) as
+    // a value and 10^-(10^12) as a radius were expanded with no bound and ended the process inside GMP (SIGFPE).
+    // 10^100000, 332,193 bits, is still written out.
+    require(cps_polynomial_set_ball_coefficient(q, 300, "1e1000000000000", "0", "1e-1000000000000", "0") == CPS_OK,
+            "set a coefficient with a decimal exponent of 10^12");
+    size_t needed = 0;
+    for (auto which : {CPS_PART_REAL, CPS_PART_REAL_RADIUS})
+        require(cps_polynomial_get_coefficient(q, 300, which, nullptr, 0, &needed) == CPS_OUT_OF_RANGE &&
+                    std::string(cps_last_error()) == "the exact value is too large to write",
+                "a coefficient part no integer holds");
+    require(cps_polynomial_set_coefficient(q, 301, "-1e100000", "0") == CPS_OK, "set 10^100000");
+    const auto wide = text([&](char *b, size_t n, size_t *l) { return cps_polynomial_get_coefficient(q, 301, CPS_PART_REAL, b, n, l); });
+    require(wide.size() == 100002 && wide.starts_with("-10") && wide.find_first_not_of('0', 2) == std::string::npos,
+            "-10^100000 written out");
     size_t unused = 0;
     require(cps_polynomial_get_coefficient(p, 0, static_cast<cps_coefficient_part>(7), nullptr, 0, &unused) == CPS_INVALID_ARGUMENT,
             "a bad part accepted");

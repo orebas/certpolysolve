@@ -152,6 +152,104 @@ std::optional<slong> translated_height_lower_bound(const fmpz_poly_t p, const fm
     return log2_value - lead_bits - rounding;
 }
 namespace {
+// log2 of a lower bound on a ball's modulus that is not zero: a magnitude m 2^(e - MAG_BITS) has
+// m >= 2^(MAG_BITS - 1), so the value is at least 2^(e - 1).
+slong lower_log2(const mag_t lower) {
+    if (mag_is_zero(lower) || mag_is_inf(lower) || !fmpz_fits_si(MAG_EXPREF(lower)))
+        return TranslateLowerBounds::none;
+    const slong exponent = fmpz_get_si(MAG_EXPREF(lower));
+    // Kept far from the ends of the range, so that the rules' sums of a few of these cannot overflow.
+    if (exponent < WORD_MIN / 8 || exponent > WORD_MAX / 8)
+        return TranslateLowerBounds::none;
+    return exponent - 1;
+}
+} // namespace
+slong TranslateLowerBounds::height_floor() const {
+    slong floor = none;
+    for (size_t k = 0; k < log2.size(); ++k) floor = std::max(floor, relative(k));
+    return floor;
+}
+double TranslateLowerBounds::height_floor_at(double t) const {
+    double floor = -HUGE_VAL;
+    const size_t n = log2.empty() ? 0 : log2.size() - 1;
+    for (size_t k = 0; k < log2.size(); ++k)
+        if (log2[k] != none)
+            floor = std::max(floor, static_cast<double>(relative(k)) - t * static_cast<double>(n - k));
+    return floor;
+}
+std::optional<TranslateLowerBounds> translate_lower_bounds(const fmpz_poly_t p, const fmpq_t center,
+                                                           const std::vector<slong> &which, slong precision) {
+    const slong n = fmpz_poly_degree(p);
+    if (n < 1) return std::nullopt;
+    TranslateLowerBounds out;
+    out.lead_log2 = static_cast<slong>(fmpz_bits(fmpz_poly_lead(p)));
+    out.source_log2 = FLINT_ABS(fmpz_poly_max_bits(p));
+    out.log2.assign(static_cast<size_t>(n + 1), TranslateLowerBounds::none);
+    RealBall point, weight, sum;
+    Magnitude lower;
+    arb_set_fmpq(point.value(), center, precision);
+    for (const slong k : which) {
+        if (k < 0 || k > n) continue;
+        // The weight C(j, k) center^(j - k), from that of j - 1 by center j / (j - k).
+        arb_one(weight.value());
+        arb_zero(sum.value());
+        for (slong j = k; j <= n; ++j) {
+            if (j > k) {
+                arb_mul(weight.value(), weight.value(), point.value(), precision);
+                arb_mul_si(weight.value(), weight.value(), j, precision);
+                arb_div_si(weight.value(), weight.value(), j - k, precision);
+            }
+            arb_addmul_fmpz(sum.value(), weight.value(), p->coeffs + j, precision);
+        }
+        arb_get_mag_lower(lower.value(), sum.value());
+        out.log2[static_cast<size_t>(k)] = lower_log2(lower.value());
+    }
+    return out;
+}
+std::optional<TranslateLowerBounds> translate_lower_bounds(const GaussianPolynomial &p, const GaussianRational &center,
+                                                           const std::vector<slong> &which, slong precision) {
+    if (p.size() < 2 || p.size() > static_cast<size_t>(WORD_MAX)) return std::nullopt;
+    const slong n = static_cast<slong>(p.size()) - 1;
+    ComplexPolynomial enclosed;
+    enclose_gaussian(enclosed.value(), p, precision);
+    if (acb_poly_length(enclosed.value()) != n + 1) return std::nullopt;
+    Magnitude size;
+    acb_get_mag(size.value(), enclosed.value()->coeffs + n);
+    if (mag_is_zero(size.value()) || mag_is_inf(size.value()) || !fmpz_fits_si(MAG_EXPREF(size.value())))
+        return std::nullopt;
+    TranslateLowerBounds out;
+    out.lead_log2 = fmpz_get_si(MAG_EXPREF(size.value()));
+    if (out.lead_log2 < WORD_MIN / 8 || out.lead_log2 > WORD_MAX / 8) return std::nullopt;
+    out.log2.assign(static_cast<size_t>(n + 1), TranslateLowerBounds::none);
+    out.source_log2 = out.lead_log2;
+    for (slong j = 0; j < n; ++j) {
+        acb_get_mag(size.value(), enclosed.value()->coeffs + j);
+        if (mag_is_zero(size.value())) continue;
+        if (mag_is_inf(size.value()) || !fmpz_fits_si(MAG_EXPREF(size.value()))) return std::nullopt;
+        out.source_log2 = std::max(out.source_log2, fmpz_get_si(MAG_EXPREF(size.value())));
+    }
+    if (out.source_log2 > WORD_MAX / 8) return std::nullopt;
+    ComplexBall point, weight, sum;
+    arb_set_fmpq(acb_realref(point.value()), center.real.value(), precision);
+    arb_set_fmpq(acb_imagref(point.value()), center.imag.value(), precision);
+    for (const slong k : which) {
+        if (k < 0 || k > n) continue;
+        acb_one(weight.value());
+        acb_zero(sum.value());
+        for (slong j = k; j <= n; ++j) {
+            if (j > k) {
+                acb_mul(weight.value(), weight.value(), point.value(), precision);
+                acb_mul_si(weight.value(), weight.value(), j, precision);
+                acb_div_si(weight.value(), weight.value(), j - k, precision);
+            }
+            acb_addmul(sum.value(), weight.value(), enclosed.value()->coeffs + j, precision);
+        }
+        acb_get_mag_lower(size.value(), sum.value());
+        out.log2[static_cast<size_t>(k)] = lower_log2(size.value());
+    }
+    return out;
+}
+namespace {
 slong lowest_present(const HeightProfile &p) {
     return static_cast<slong>(std::find(p.present.begin(), p.present.end(), true) - p.present.begin());
 }
@@ -223,6 +321,21 @@ double root_scale(const HeightProfile &p) {
     const slong n = static_cast<slong>(p.bits.size()) - 1, low = lowest_present(p);
     if (n <= 0 || !p.present.back() || low >= n) return 0;
     return static_cast<double>(p.bits[static_cast<size_t>(low)] - p.bits.back()) / static_cast<double>(n - low);
+}
+std::vector<slong> dominant_coefficients(const HeightProfile &p, double t, bool constant_term) {
+    slong largest = -1, largest_at_scale = -1;
+    double best = -HUGE_VAL, best_at_scale = -HUGE_VAL;
+    for (slong k = 0; k < static_cast<slong>(p.bits.size()); ++k) {
+        if (!p.present[static_cast<size_t>(k)]) continue;
+        const double bits = static_cast<double>(p.bits[static_cast<size_t>(k)]);
+        if (bits > best) best = bits, largest = k;
+        if (bits + t * static_cast<double>(k) > best_at_scale) best_at_scale = bits + t * static_cast<double>(k), largest_at_scale = k;
+    }
+    std::vector<slong> out;
+    if (constant_term) out.push_back(0);
+    for (const slong k : {largest, largest_at_scale})
+        if (k > 0 && std::find(out.begin(), out.end(), k) == out.end()) out.push_back(k);
+    return out;
 }
 double worst_height_excess(const HeightProfile &after, const HeightProfile &before) {
     if (after.bits.size() != before.bits.size() || after.bits.size() < 2 || !after.present.back() ||
@@ -298,6 +411,16 @@ bool center_height_allows_gain(const GaussianPolynomial &p) {
     if (fmpq_is_zero(leading.value())) return false;
     fmpq_mul_2exp(leading.value(),leading.value(),2*FLINT_BIT_COUNT(static_cast<ulong>(p.size()-1)));
     return fmpq_cmp(maximum.value(),leading.value())>=0;
+}
+bool gaussian_translate_cannot_improve_height(const TranslateLowerBounds &bounds) {
+    if (bounds.log2.size() < 2) return false;
+    slong largest = TranslateLowerBounds::none;
+    for (const slong bound : bounds.log2) largest = std::max(largest, bound);
+    if (largest == TranslateLowerBounds::none) return false;
+    const slong gain = static_cast<slong>(FLINT_BIT_COUNT(static_cast<ulong>(bounds.log2.size() - 1)));
+    // Some coefficient of the translate has 4^g |coefficient|^2 >= 2^(2 largest + 2 g) >= 2^(2 source_log2), which
+    // is above max_k |p_k|^2.
+    return largest + gain >= bounds.source_log2;
 }
 bool gaussian_center_improves_height(const GaussianPolynomial &before, const GaussianPolynomial &after) {
     // Compare squared moduli exactly, so complex scaling of the polynomial
@@ -396,6 +519,16 @@ void round_center(acb_t center, slong bits) {
             arb_zero(part);
         else
             arf_set_round(arb_midref(part), arb_midref(part), bits, ARF_RND_NEAR);
+    }
+}
+void round_center_to_spread(acb_t center, double spread_log2, slong margin_bits) {
+    if (!std::isfinite(spread_log2) || !acb_is_finite(center))
+        return;
+    const slong grid = static_cast<slong>(std::floor(spread_log2)) - margin_bits;
+    for (arb_ptr part : {acb_realref(center), acb_imagref(center)}) {
+        if (arf_is_zero(arb_midref(part))) continue;
+        const slong bits = std::max<slong>(2, arf_abs_bound_lt_2exp_si(arb_midref(part)) - grid);
+        arf_set_round(arb_midref(part), arb_midref(part), bits, ARF_RND_NEAR);
     }
 }
 bool center_integer(fmpz_poly_t out, const fmpz_poly_t p, const fmpq_t center, uint64_t budget,

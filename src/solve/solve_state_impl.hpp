@@ -40,6 +40,13 @@ struct SolveState::Impl {
     // The all-real seed pass's outcome on the input before routing (hint_real_line_seeds): taken by the factor equal
     // to its polynomial at preprocessing.
     std::optional<RealLineSeedHint> real_line_hint;
+    // The input's exact preparation where it was made before this state (the constructor that takes a PreparedInput),
+    // and the time it took: preprocess takes its products in place of its own calls, once.
+    std::optional<SquarefreePreparation> prepared_before;
+    uint64_t prepared_before_ns = 0;
+    std::vector<FactorCertificates> handoff_factors;
+    std::optional<cps_result> handoff_previous;
+    CertificateHandoffStatistics handoff_statistics;
     bool secular_converted = false;
     bool native_fallback = false;
     std::unique_ptr<SecularRefinement> native_secular;
@@ -123,6 +130,7 @@ struct SolveState::Impl {
     }
     void enclose_factor(FactorState &f, acb_poly_t p, slong precision, bool observe = true);
     void preprocess(const cps_options &o);
+    void publish_handoff_certificates(cps_result &, const cps_options &);
     // Subdivision starts where every method starts: the working precision of
     // the factor's current goal, never below the precision that proved the
     // degree. Each component raises only as its own tests need; the precision

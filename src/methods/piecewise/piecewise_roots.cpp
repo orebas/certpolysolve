@@ -200,14 +200,28 @@ void PiecewiseRootState::Impl::configure(const cps_options &o) {
         !fmpq_equal(o.absolute_tolerance.significand.value(), settings.absolute_tolerance.significand.value()) ||
         !fmpz_equal(o.absolute_tolerance.exponent.value(), settings.absolute_tolerance.exponent.value()) ||
         o.absolute_tolerance.radix != settings.absolute_tolerance.radix);
+    // A larger recording allowance could expose an owner whose earlier observation was outside
+    // the old ledger. Only a first round seen under one allowance may earn hard-owner credit.
+    if (changed || (collect_shortfalls &&
+        (!supports_partial_refinement(o) || settings.temporary_bytes != o.temporary_bytes))) {
+        collect_shortfalls = false;
+        decltype(owner_shortfalls){}.swap(owner_shortfalls);
+        if (changed) rung_price.reset();
+    }
     // Discovery stopping depends on the goal. (The solve's iteration
     // budget, cps_options::max_iterations, does not count this method's
     // local refinement, so it is not part of the test.)
     if (changed) {
         searched_model_bits = searched_precision = 0;
         progress_model_bits = progress_precision = 0;
+        // A new goal rebuilds the guards from the roots that meet it: what was a copy of a held root under the old
+        // goal (a member of a counted cluster, say) may be a lead again. Every candidate is back in the pool.
+        dropped_candidate.clear();
         finishing.reset();
         pilot_work = marginal_pilot_work = 0;
+        tier_asked = false;
+        ball_stalled.clear();
+        tier_refusals.clear();
         failed_finisher_precision = 0;
     }
     settings = o;
@@ -250,7 +264,7 @@ void PiecewiseRootState::Impl::configure(const cps_options &o) {
         for (const auto &root : result.roots) mark_finished_owner(root);
     }
     force_reseed = !discovered();
-    precision = std::max(precision, resources::precision_sum(resources::precision_sum(resources::precision_product(model_bits, 2), o.bits), 64));
+    precision = std::max(precision, piecewise_rung_precision(o.bits, model_bits));
 }
 void PiecewiseRootState::Impl::observe_population(bool terminal) {
     if (!config.observe_population) return;
@@ -370,6 +384,16 @@ bool PiecewiseRootState::Impl::regime_exit_due() const {
     return counted_work(stats.work) * static_cast<double>(stats.construction_units) >
            construction_work(stats.work) * units;
 }
+void PiecewiseRootState::Impl::publish_disjoint_goal_root(Root &&proof) {
+    covered += proof.count;
+    ++stats.certificates;
+    index.insert(proof, result.roots.size());
+    result.roots.push_back(std::move(proof));
+    const auto &held = result.roots.back();
+    remember_ownership(held, new_owner, false);
+    mark_finished_owner(held);
+    guards.insert(held, held);
+}
 cps_result PiecewiseRootState::Impl::advance(const cps_options &o) {
     // Reject before configure can filter proofs or discard continuation
     // state. An unsupported query must not inherit prior success flags.
@@ -385,6 +409,7 @@ cps_result PiecewiseRootState::Impl::advance(const cps_options &o) {
     result.goal = engine_goal(o);
     result.progress.work_units_this_call = 0;
     if (!length) { result.termination = CPS_ZERO_POLYNOMIAL; return result; }
+    bool cancelled_after_count = false;
     while (!finished() && !refused && !stats.regime_exits && !o.cancelled() && !axis_spent() &&
            result.progress.work_units_this_call < o.work_units &&
            static_cast<uint64_t>(precision) <= o.max_work_bits) {
@@ -397,6 +422,7 @@ cps_result PiecewiseRootState::Impl::advance(const cps_options &o) {
         snapshot(false, o);
         ++result.progress.work_units_this_call;
         ++result.statistics_v2.work_units;
+        if (rung_price) { advance_rung_price(o); continue; }
         if (finishing) { advance_finisher(o); continue; }
         if (!models) { start_round(o); continue; }
         if (pending) { process_pending(models->model(), o); continue; }
@@ -410,19 +436,41 @@ cps_result PiecewiseRootState::Impl::advance(const cps_options &o) {
         } else if (next == PiecewiseModelStep::Refused) {
             refused = true;
         } else if (next == PiecewiseModelStep::Done) {
-            if (finish_round(o) == RoundStep::Stop) break;
+            // The round's last cohort (PiecewiseRootConfig::finisher_round_end): the owners its last batch made,
+            // and those the cohorts before could not afford, before the round ends and another is built for them.
+            // The cursor answers Done again when the cohort is over.
+            if (config.finisher_round_end && !config.axis_only && !round_end_cohort) {
+                round_end_cohort = true;
+                begin_finishing(config.finisher_round_end_whole ? counted_work(stats.work) - round_start_work
+                                                                : construction_work(stats.work) - round_start_construction,
+                                o, true);
+                if (finishing) {
+                    ++stats.finisher_round_end_cohorts;
+                    continue;
+                }
+            }
+            const auto step = finish_round(o);
+            if (step != RoundStep::Continue) {
+                cancelled_after_count = step == RoundStep::CancelledAfterCount;
+                break;
+            }
         }
     }
     // A cancelled candidate-generation pass may have produced only part
     // of its proposals. Do not record it as an exhausted discovery pass.
     if (force_reseed && o.cancelled()) recovery_interrupted = true;
+    // Where the rounds stop short (a regime exit, a refused model) the rest would go to a global method: a few
+    // missing roots are offered to the small-factor finisher first, as at the end of a round. Its allowance is
+    // within the call's remaining units, so a call stopped by its budget buys nothing here.
+    if (!cancelled_after_count && !o.cancelled() && (refused || stats.regime_exits) && residual_due())
+        cancelled_after_count = finish_residual(o) == RoundStep::CancelledAfterCount;
     result.complete = finished();
     stats.discovery_count = ownership ? zeros + ownership->count() : 0;
     stats.final_accurate_count = covered;
     if (config.observe) config.observe(stats, "advance-complete");
     observe_population(true);
     snapshot(true, o);
-    result.goal_met = result.complete;
+    result.goal_met = result.complete && !cancelled_after_count;
     // What the caller receives at a stop short of the goal is a complete
     // cover (cover_at_stop); the state keeps its certified regions.
     std::vector<Root> returned = result.roots;
@@ -451,6 +499,10 @@ cps_result PiecewiseRootState::Impl::advance(const cps_options &o) {
     result.progress.stop_reason = result.complete ? CPS_STOP_NONE : o.cancelled() ? CPS_STOP_CANCELLED :
         range_refused ? CPS_STOP_INPUT :
         result.termination == CPS_WORK_LIMIT ? CPS_STOP_WORK_BUDGET : CPS_STOP_PRECISION;
+    if (cancelled_after_count) {
+        result.termination = CPS_CANCELLED;
+        result.progress.stop_reason = CPS_STOP_CANCELLED;
+    }
     result.progress.pending_components = result.complete ? 0 : 1;
     result.components = {{0, result.work_bits, 0, covered,
         result.complete ? CPS_COMPONENT_FINISHED : result.termination == CPS_PRECISION_LIMIT ?
@@ -470,6 +522,23 @@ PiecewiseRootState::~PiecewiseRootState() = default;
 cps_result PiecewiseRootState::advance(const cps_options &o) { return impl_->advance(o); }
 const PiecewiseRootStatistics &PiecewiseRootState::statistics() const { return impl_->stats; }
 size_t PiecewiseRootState::certified_regions() const { return impl_->result.roots.size(); }
+std::vector<Root> PiecewiseRootState::retained_certificates() const {
+    std::vector<Root> proofs;
+    RootIndex index;
+    const auto admit = [&](const Root &proof) {
+        if (!proof.count || index.overlaps(proof, proofs)) return;
+        index.insert(proof, proofs.size());
+        proofs.push_back(proof);
+    };
+    for (const auto &proof : impl_->result.roots) admit(proof);
+    // Most recent first: an older, wider version of the same root cannot
+    // displace a newer proof or be counted beside it.
+    for (auto i = impl_->retained.rbegin(); i != impl_->retained.rend(); ++i) admit(*i);
+    if (impl_->ownership)
+        for (size_t id = 0; id < impl_->owner_candidate.size(); ++id)
+            if (impl_->ownership->active(id)) admit(impl_->ownership->proof(id));
+    return proofs;
+}
 cps_result solve_piecewise_roots(const DensePolynomial &p, const cps_options &o, PiecewiseRootStatistics &s,
                                 PiecewiseRootConfig config) {
     PiecewiseRootState state(p, config);

@@ -249,7 +249,20 @@ struct Outcome {
 struct Settings {
     bool reflection = true, fault = false, sparse = false;
     uint64_t bits = 53;
+    // The cancellation polls the attempt makes are counted; with cancel_at > 0 the poll of that number and every later
+    // one reports a cancellation (a deadline arriving at any point of the attempt).
+    uint64_t cancel_at = 0;
+    uint64_t *polls = nullptr;
 };
+
+struct PollCounter {
+    uint64_t cancel_at = 0, seen = 0;
+};
+int count_poll(void *data) {
+    auto *counter = static_cast<PollCounter *>(data);
+    ++counter->seen;
+    return counter->cancel_at && counter->seen >= counter->cancel_at;
+}
 
 Outcome attempt(const d::ComplexPolynomial &polynomial, const Settings &settings) {
     const slong degree = acb_poly_degree(polynomial.value());
@@ -269,6 +282,9 @@ Outcome attempt(const d::ComplexPolynomial &polynomial, const Settings &settings
     cps_options options;
     options.goal = CPS_ROOT_APPROXIMATION;
     options.bits = settings.bits;
+    PollCounter counter{settings.cancel_at, 0};
+    options.cancel = count_poll;
+    options.cancel_data = &counter;
     d::EnginePolicy policy;
     policy.study_statistics = std::make_shared<d::StudyStatistics>();
     policy.conjugate_reflection = settings.reflection;
@@ -278,6 +294,8 @@ Outcome attempt(const d::ComplexPolynomial &polynomial, const Settings &settings
     out.certified = d::machine_newton_cover(out.cover, source, nullptr, options, 85, true, work, true, &policy, nullptr,
                                             nullptr, nullptr, true, &out.partial);
     out.counts = *policy.study_statistics;
+    if (settings.polls)
+        *settings.polls = counter.seen;
     return out;
 }
 
@@ -536,12 +554,62 @@ void open_point_tests() {
     require(reflected_beyond >= 1, "no fixture with a goal beyond binary64 was completed by reflections");
 }
 
+// A cancellation at any poll of an attempt with one wrong pair (the reflections are refused and replaced by the
+// points' own certificates, unreflect): the attempt either refuses or certifies a cover in which every region holds
+// exactly one planted root. Until 29 November 2026 a cancellation inside unreflect's pass left the points it had not
+// reached with an empty region at 0 + 0i, and the attempt could certify that cover (code review of 22 November, S1).
+void cancellation_tests() {
+    const auto roots = with_conjugates({{0.0, 1.0}, {1.0, 1.0}, {-2.0, 1.0}, {0.5, 0.5}, {2.0, 3.0}, {-1.0, 2.0},
+                                        {1.0, 0.25}, {-0.5, 4.0}},
+                                       {3.0, -3.0, 0.75});
+    const d::ComplexPolynomial p = from_roots(roots);
+    uint64_t total = 0;
+    const Outcome whole = attempt(p, {.fault = true, .polls = &total});
+    require(whole.certified && whole.counts.machine_cover_reflection_refusals > 0,
+            "cancellation: the uncancelled attempt with a wrong pair does not reach unreflect");
+    require(total > 0, "cancellation: the attempt made no poll");
+    uint64_t refused = 0;
+    for (uint64_t at = 1; at <= total; ++at) {
+        const Outcome cut = attempt(p, {.fault = true, .cancel_at = at});
+        if (!cut.certified) {
+            ++refused;
+            continue;
+        }
+        require_cover(cut.cover, roots, "cancelled at poll " + std::to_string(at) + " of " + std::to_string(total));
+    }
+    require(refused > 0, "cancellation: no cancelled attempt refused, so the test shows nothing");
+
+    // A goal beyond binary64 with a wrong pair: the ball certificates' pass holds the second points of pairs back,
+    // their reflections do not make a disjoint cover, and they are asked themselves (ask_held_back). A cancellation
+    // seen there ends the attempt: no cancelled attempt polls more than twice after the poll that cancelled it, as at
+    // every other step of this attempt. Until 29 November 2026 the points held back were still asked one after another
+    // after a cancellation, each polling again: four polls after it, with three or four held back (code review of
+    // 22 November 2026, S8.1). Its other half, a failed prepare there, has no test: each precision asked is one the
+    // pass prepared before, from the same deterministic, cached enclosure of the source.
+    const auto beyond_roots = with_conjugates({{0.0, 1.0}, {1.0, 1.0}, {-2.0, 1.0}, {0.5, 0.5}, {2.0, 3.0}},
+                                              {3.0, -3.0, 0.75});
+    const d::ComplexPolynomial beyond = from_roots(beyond_roots);
+    uint64_t beyond_total = 0;
+    const Outcome beyond_whole = attempt(beyond, {.fault = true, .bits = 100, .polls = &beyond_total});
+    require(beyond_whole.certified && beyond_total > 0, "cancellation: the 100-bit attempt with a wrong pair failed");
+    require_cover(beyond_whole.cover, beyond_roots, "the 100-bit attempt with a wrong pair");
+    for (uint64_t at = 1; at <= beyond_total; ++at) {
+        uint64_t seen = 0;
+        const Outcome cut = attempt(beyond, {.fault = true, .bits = 100, .cancel_at = at, .polls = &seen});
+        const std::string where = "100 bits, cancelled at poll " + std::to_string(at) + " of " + std::to_string(beyond_total);
+        require(seen >= at && seen - at <= 2, where + ": " + std::to_string(seen - at) + " polls after the cancellation");
+        if (cut.certified)
+            require_cover(cut.cover, beyond_roots, where);
+    }
+}
+
 int main() {
     certpolysolve::ThreadScope lifetime;
     try {
         pairing_tests();
         attempt_tests();
         open_point_tests();
+        cancellation_tests();
         std::cout << "conjugate pairs tests passed\n";
         return 0;
     } catch (const std::exception &error) {

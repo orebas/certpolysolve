@@ -69,6 +69,10 @@ struct SearchProgress {
     uint64_t work_units_this_call, pending_components, live_cells;
     uint64_t min_pending_bits, max_pending_bits, max_outer_bits;
     uint64_t preprocessing_limited, input_uncertainty;
+    // The most sweeps one solve under the iteration budget made (cps_statistics.solve_sweeps): a solve state's own
+    // count (SolveState::advance), the certificate attempt's packet, a split input's factors, the solve a piecewise
+    // attempt hands on; never the piecewise method's own work. At most the budget where one is set.
+    uint64_t solve_sweeps;
     cps_stop_reason stop_reason;
 };
 } // namespace certpolysolve::detail

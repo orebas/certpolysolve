@@ -320,6 +320,17 @@ static void sparse_attempt() {
     result = certpolysolve::real_roots(input(p), options);
     check_sparse_answer(result, terms, 2, 200, "x^4096 - 2 at 200 bits");
     require(result.work_bits() >= 200, "the 200-bit answer did not report its working precision");
+    // A goal of 2^63 - 2 bits, the largest the API takes, under a cap of 4096: the sparse recursion's first goal is
+    // the caller's bits plus 5, which wrapped negative past 2^63 - 6 and failed the solve ("negative size or working
+    // precision"). Saturated, it exceeds the cap as 2^63 - 6's does, and both stop at the cap alike.
+    options.max_bits = 4096;
+    options.bits = (UINT64_C(1) << 63) - 6;
+    const auto below = certpolysolve::real_roots(input(p), options);
+    options.bits = (UINT64_C(1) << 63) - 2;
+    const auto largest = certpolysolve::real_roots(input(p), options);
+    require(below.stop() == certpolysolve::Stop::precision_cap && largest.stop() == below.stop() &&
+                largest.roots().size() == below.roots().size() && !largest.goal_met(),
+            "a goal of 2^63 - 2 bits did not stop at the cap as 2^63 - 6 does: " + largest.message());
     // One unit below the attempt's budget threshold: no attempt of either kind.
     certpolysolve::Options budgeted;
     budgeted.bits = 53;

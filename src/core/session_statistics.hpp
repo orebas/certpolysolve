@@ -17,9 +17,12 @@ struct CarriedStatistics {
     SearchStatistics v2{};
     CandidateStatistics v3{};
     uint64_t highest_work_bits = 0;
+    // The most sweeps one solve made (SearchProgress::solve_sweeps): the largest, not a sum.
+    uint64_t solve_sweeps = 0;
     // What the engine that hands over had counted.
     void carry(const cps_result &before) {
         highest_work_bits = std::max({highest_work_bits, before.progress.max_outer_bits, before.work_bits});
+        solve_sweeps = std::max(solve_sweeps, before.progress.solve_sweeps);
         for (auto field : statistics::carried_stage_fields)
             v1.*field = resources::add(v1.*field, resources::add(before.statistics.*field, before.carried_v1.*field));
         statistics::add_saturating(v2, before.statistics_v2, statistics::search_fields);
@@ -28,6 +31,7 @@ struct CarriedStatistics {
     // The session's count: the engines before, plus the current one's.
     void add_to(cps_result &result) const {
         result.progress.max_outer_bits = std::max({result.progress.max_outer_bits, result.work_bits, highest_work_bits});
+        result.progress.solve_sweeps = std::max(result.progress.solve_sweeps, solve_sweeps);
         statistics::add_saturating(result.carried_v1, v1, statistics::carried_stage_fields);
         statistics::add_saturating(result.statistics_v2, v2, statistics::search_fields);
         statistics::add_saturating(result.statistics_v3, v3, statistics::candidate_fields);

@@ -2,10 +2,14 @@
 // random covers of every size below, at and above the 128 regions from which the real-axis sweep used to start
 // (since 25 October 2026 it sweeps at every size: dev/docs/easy-inputs-profile-20261025.md). Each answer depends
 // only on which pairs meet, so the sweep must give exactly the brute-force answer.
+// And the merge of overlapping regions (merge_overlapping) against the loop that compared every pair in every pass
+// (merges, below).
 #include "core/cover.hpp"
 #include "certify/cover_sweep.hpp"
+#include "core/resource_limits.hpp"
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <random>
@@ -303,8 +307,141 @@ void mixed_precision_ranks() {
 }
 } // namespace
 
+// merge_overlapping as it was until 1 December 2026: every pair compared in every pass. The merge now leaves out the
+// turns of regions that meet no later region when a pass starts, and must give this loop's cover: the same regions in
+// the same order, box for box and end for end.
+bool merge_by_every_pair(std::vector<d::Root> &cover, slong precision) {
+    if (d::disjoint(cover)) return true;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < cover.size(); ++i)
+            for (size_t j = i + 1; j < cover.size();) {
+                if (!acb_overlaps(cover[i].box.value(), cover[j].box.value())) {
+                    ++j;
+                    continue;
+                }
+                acb_union(cover[i].box.value(), cover[i].box.value(), cover[j].box.value(),
+                          d::resources::precision_sum(precision, 16));
+                cover[i].count += cover[j].count;
+                cover[i].multiplicity = 0;
+                cover[i].realness = cover[i].realness == CPS_REAL && cover[j].realness == CPS_REAL ? CPS_REAL
+                                                                                                   : CPS_REAL_UNKNOWN;
+                cover[i].certificate = "complete-factor-cover-union";
+                cover[i].publish(precision);
+                cover.erase(cover.begin() + static_cast<std::ptrdiff_t>(j));
+                changed = true;
+            }
+    }
+    return false;
+}
+
+bool same_covers(const std::vector<d::Root> &a, const std::vector<d::Root> &b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!acb_equal(a[i].box.value(), b[i].box.value()) || a[i].count != b[i].count ||
+            a[i].multiplicity != b[i].multiplicity || a[i].realness != b[i].realness ||
+            a[i].certificate != b[i].certificate)
+            return false;
+        for (size_t k = 0; k < 4; ++k)
+            if (!arf_equal(a[i].endpoints[k].value(), b[i].endpoints[k].value())) return false;
+    }
+    return true;
+}
+
+// Counts, multiplicities and realness as covers of factors carry them, published at 64 bits.
+void dress(std::vector<d::Root> &roots, std::mt19937_64 &rng) {
+    for (auto &root : roots) {
+        root.count = 1 + rng() % 3;
+        root.multiplicity = rng() % 2 ? root.count : 0;
+        root.realness = rng() % 3 == 0 ? CPS_REAL : CPS_REAL_UNKNOWN;
+        root.certificate = "test";
+        root.publish(64);
+    }
+}
+
+size_t merge_as_every_pair_did(std::vector<d::Root> roots) {
+    uint64_t before = 0, after = 0;
+    for (const auto &root : roots) before += root.count;
+    auto expected = roots;
+    const bool was_disjoint = merge_by_every_pair(expected, 64);
+    require(d::merge_overlapping(roots, 64) == was_disjoint, "the merge's answer differs from every pair compared");
+    require(same_covers(roots, expected), "the merge's cover differs from every pair compared");
+    for (const auto &root : roots) after += root.count;
+    require(d::disjoint(roots) && before == after, "the merged cover is not disjoint or lost a count");
+    return expected.size();
+}
+
+void merges() {
+    std::mt19937_64 rng(20261201);
+    size_t covers = 0, merged = 0, chained = 0;
+    // Random covers, from ones that rarely meet to ones that mostly do: a join grows a region, so that it meets
+    // regions it did not meet before, earlier ones too (a second pass).
+    for (const size_t n : {2u, 3u, 5u, 17u, 64u, 129u, 400u})
+        for (const double spread : {1e-4, 1e-3, 1e-2, 5e-2, 0.2})
+            for (const bool mirrored : {false, true})
+                for (int repeat = 0; repeat < 6; ++repeat) {
+                    auto roots = cover(rng, n, spread, mirrored);
+                    dress(roots, rng);
+                    const size_t left = merge_as_every_pair_did(roots);
+                    ++covers;
+                    merged += left < n;
+                    chained += left + 1 < n;
+                }
+    require(merged > 100 && chained > 50, "the merge fixtures rarely merge");
+    // Chains in every order of the cover: each box meets the next one only, so one region is left, and which join
+    // comes first depends on the order.
+    for (int repeat = 0; repeat < 40; ++repeat) {
+        std::vector<d::Root> chain;
+        for (slong i = 0; i < 12; ++i) chain.push_back(rectangle(3 * i, 0, 2, 1));
+        for (slong i = 0; i < 30; ++i) chain.push_back(rectangle(5 * i, 40 + 5 * (i % 7), 1, 1));
+        dress(chain, rng);
+        std::shuffle(chain.begin(), chain.end(), rng);
+        require(merge_as_every_pair_did(chain) == 31, "a chain of twelve boxes did not become one region");
+    }
+    // Many regions and three groups that meet. A grid of 3,025 against every pair compared, timed; then a grid of
+    // 60,025, twenty times larger, alone. Comparing every pair costs 394 times the smaller grid's time there (119 s
+    // against 0.3 s when this was written); the merge must stay below 50 times it, whatever the build and the load.
+    double every_pair_seconds = 0;
+    for (const size_t side : {55u, 245u}) {
+        std::vector<d::Root> grid;
+        for (size_t i = 0; i < side; ++i)
+            for (size_t j = 0; j < side; ++j)
+                grid.push_back(rectangle(static_cast<slong>(4 * i), static_cast<slong>(4 * j), 1, 1));
+        // Three boxes widened to touch the two beside them (the boxes are 2 wide and 4 apart), in three different rows.
+        for (const size_t at : {side + 1, grid.size() / 2, grid.size() - side - 2})
+            mag_set_ui(arb_radref(acb_realref(grid[at].box.value())), 3);
+        dress(grid, rng);
+        const auto seconds = [](auto &&work) {
+            const auto start = std::chrono::steady_clock::now();
+            work();
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        };
+        if (side == 55u) {
+            auto again = grid;
+            every_pair_seconds = seconds([&] { merge_by_every_pair(again, 64); });
+            require(merge_as_every_pair_did(grid) == grid.size() - 6, "three joins of three were expected");
+        } else {
+            uint64_t before = 0, after = 0;
+            for (const auto &root : grid) before += root.count;
+            const size_t size = grid.size();
+            bool was_disjoint = true;
+            const double merge_seconds = seconds([&] { was_disjoint = d::merge_overlapping(grid, 64); });
+            require(!was_disjoint && grid.size() == size - 6, "three joins of three were expected");
+            for (const auto &root : grid) after += root.count;
+            require(d::disjoint(grid) && before == after, "the large merged cover is not disjoint or lost a count");
+            std::cout << "merge: 3,025 regions by every pair " << every_pair_seconds << " s, 60,025 regions "
+                      << merge_seconds << " s\n";
+            require(merge_seconds < 50 * every_pair_seconds, "the merge of a large cover costs as if every pair were compared");
+        }
+    }
+    std::cout << "merge: " << covers << " random covers as every pair compared, " << merged << " with a join, "
+              << chained << " with more than one\n";
+}
+
 int main() {
     try {
+        merges();
         boundaries_and_actual_boxes();
         precision_and_compact_exponents();
         growth_controls();

@@ -3,8 +3,10 @@
 // must agree in everything but time: termination, completeness, goal, work bits, square-free verdict, the
 // diagnostics text, every region's count, multiplicity, realness, certificate and four exact endpoints, the
 // statistics and the engine counters (their times left out). Each solve must meet its goal, and with workers each
-// case must reach the split loop it is there for (cps_testing_result_split_jobs): forced piecewise at degree 5,000
-// (a Taylor row, the fixed-point transform, the finisher's blocked evaluation), forced secular on 277 roots in four
+// case must reach the split loop it is there for (cps_testing_result_split_jobs): forced piecewise at degree 10,000
+// (a Taylor row, the fixed-point transform, the finisher's blocked evaluation; 10,000 since the rings that take
+// another divisor have half their charts, 24 November 2026, and the fixed transform splits from 4,096 points), forced
+// secular on 277 roots in four
 // clusters 2^-48 apart (the multiprecision packet's Jacobi sweep, which binary64 leaves to it) and forced classical
 // at degree 600 (the binary64 engine's evaluations). Two
 // more are the input kinds the gate corpus lacks, a native secular equation of 300 terms and a program of degree 600,
@@ -222,11 +224,11 @@ void same_at_every_count(const std::function<Outcome(unsigned)> &solve, std::ini
 int main() {
     try {
         worker_option();
-        const auto piecewise = random_coefficients(5000, 20261023), classical = random_coefficients(600, 20261025);
+        const auto piecewise = random_coefficients(10000, 20261023), classical = random_coefficients(600, 20261025);
         const auto residues = random_residues(300, 20261026);
         cps_polynomial *clusters = clustered(277, 48, 20261024);
         same_at_every_count([&](unsigned w) { return coefficient_solve(piecewise, CPS_METHOD_PIECEWISE, w); },
-                            {taylor_row, fixed_transform, blocked_evaluation}, "piecewise, degree 5,000");
+                            {taylor_row, fixed_transform, blocked_evaluation}, "piecewise, degree 10,000");
         same_at_every_count([&](unsigned w) { return polynomial_solve(clusters, CPS_METHOD_SECULAR, w); },
                             {secular_packet}, "secular, 277 clustered roots");
         cps_polynomial_destroy(clusters);

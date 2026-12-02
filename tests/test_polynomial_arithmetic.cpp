@@ -192,6 +192,20 @@ void errors() {
     out = reinterpret_cast<cps_polynomial *>(&ball);
     require(cps_polynomial_power(x.get(), UINT64_C(1) << 63, &out) == CPS_OUT_OF_RANGE && !out,
             "a degree beyond addressing was accepted");
+    // A coefficient whose exact value no GMP integer holds (10^(10^12): more than 2^31 - 1 limbs) is refused, as an
+    // operand's coefficient and as a scale factor. The arithmetic expanded it with no bound, which ended the process
+    // inside GMP (SIGFPE).
+    cps_polynomial *huge = nullptr;
+    require(cps_polynomial_create(&huge) == CPS_OK &&
+                cps_polynomial_set_coefficient(huge, 1, "1e1000000000000", nullptr) == CPS_OK,
+            "10^(10^12) x");
+    const auto keep_huge = owned(huge);
+    out = reinterpret_cast<cps_polynomial *>(&ball);
+    require(cps_polynomial_multiply(huge, x.get(), &out) == CPS_OUT_OF_RANGE && !out,
+            "a product with a coefficient no integer holds was attempted");
+    out = reinterpret_cast<cps_polynomial *>(&ball);
+    require(cps_polynomial_scale(x.get(), "1e-1000000000000", nullptr, &out) == CPS_OUT_OF_RANGE && !out,
+            "a scale factor no integer holds was attempted");
     require(cps_polynomial_add(x.get(), nullptr, &out) == CPS_INVALID_ARGUMENT && !out, "a null operand was accepted");
     require(cps_polynomial_multiply(x.get(), x.get(), nullptr) == CPS_INVALID_ARGUMENT, "a null output was accepted");
     const char *roots[] = {"1", nullptr};

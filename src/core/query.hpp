@@ -37,9 +37,12 @@ struct cps_options {
     // below), so no engine reads it.
     cps_goal goal = CPS_GOAL_DEFAULT;
     cps_method method = CPS_METHOD_AUTO;
-    // max_iterations: the sweep budget of one call (0: none), counted by the candidate statistics' sweeps of the
-    // solve state that owns the call. A state is advanced once and counts no sweep before its advance, so its count
-    // is the call's (a hand-off and a nested solve are fresh states, with their part of the budget).
+    // max_iterations: the sweep budget of each solve of the classical or secular method (0: none; since 2 December
+    // 2026, before that one budget for the call), counted by the candidate statistics' sweeps of the solve state. A
+    // state is advanced once and counts no sweep before its advance, so its count is its solve's. The solve a
+    // piecewise attempt hands on, each factor's solve of a split input and each certificate attempt are solves of their
+    // own with the whole budget; a solve's own nested local solves, the real-only route's refinements and a program's
+    // parts get what their solve has left. The piecewise method's own work is not under it.
     uint64_t bits = CPS_DEFAULT_BITS, max_work_bits = CPS_DEFAULT_MAX_WORK_BITS, max_iterations = 0;
     uint64_t exact_budget = UINT64_MAX;
     uint64_t exact_operations = UINT64_MAX, temporary_bytes = UINT64_MAX;

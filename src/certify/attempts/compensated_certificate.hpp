@@ -25,6 +25,8 @@
 #include "core/cover.hpp"
 #include "core/query.hpp"
 #include <flint/acb_poly.h>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -72,6 +74,17 @@ struct CompensatedAhead {
     CompensatedEvaluation evaluation;
     CompensatedGeometry geometry;
     double second = 0;
+    // Which of its certificates made this entry, for a maker that keeps several and offers their entries by the
+    // point alone (the finisher's windows: the cell). Written and compared by that maker; this class reads the
+    // point and the precision only, so an entry must be offered to the certificate that made it.
+    std::array<int64_t, 3> maker{};
+    // Whether this stands for the binary64 point (re, im) at `bits`: made for this very point (the same bits of both
+    // parts) and this precision. A try that finds it so evaluates nothing again.
+    bool made_for(double re, double im, slong bits) const {
+        return state != State::None && precision == bits &&
+               std::bit_cast<uint64_t>(x_re) == std::bit_cast<uint64_t>(re) &&
+               std::bit_cast<uint64_t>(x_im) == std::bit_cast<uint64_t>(im);
+    }
 };
 
 class CompensatedCertificate {
@@ -79,7 +92,16 @@ class CompensatedCertificate {
     // From the coefficient enclosure of the attempt's source (the polynomial itself; its roots do not depend on the
     // scale). Unavailable (available() false) where the degree is below 1, a coefficient is not finite, or the
     // leading coefficient's ball may hold 0.
-    explicit CompensatedCertificate(const acb_poly_t polynomial);
+    //
+    // `omitted`, where given and not zero, bounds a function left out of the polynomial: the class then proves its
+    // statements for every f = g + E, g a polynomial in the coefficient balls and E analytic with |E| <= omitted on
+    // the closed disk of twice a proved rectangle's half-width about its centre (the larger of the two circles of
+    // prove's test). That disk lies within four times the published box's larger radius of the box's midpoint (the
+    // centre is in the box, and the half-width is at most its radius). Only the caller knows where its bound
+    // holds: it must check that this disk lies there before it uses a rectangle. The bound enters the test as a
+    // part of the value's error (finish_evaluation); with none given no operation changes. Unavailable where the
+    // bound is not finite.
+    explicit CompensatedCertificate(const acb_poly_t polynomial, mag_srcptr omitted = nullptr);
     bool available() const { return !terms_.empty(); }
     int64_t degree() const { return static_cast<int64_t>(terms_.size()) - 1; }
     // The coefficients are held as a_k 2^-scale(): the evaluation's values and bounds are in those units.
@@ -125,7 +147,7 @@ class CompensatedCertificate {
     // leave out goes into the errors) the evaluation would be spent for nothing at every point. True where no
     // coefficient carries an error, or where an absolute tolerance sets the half-width.
     bool may_certify(double x_re, double x_im, const cps_options &options) const;
-    // Whether some coefficient carries an error (may_certify's test runs only then).
+    // Whether some coefficient carries an error, or a function was left out (may_certify's test runs only then).
     bool carries_errors() const { return errors_; }
     // Whether every polynomial in the coefficient balls has real coefficients: every ball's imaginary part is exactly
     // zero. The roots of each then come in conjugate pairs with their multiplicities, so the reflection in the real
@@ -161,7 +183,7 @@ class CompensatedCertificate {
     // Returns whether a point
     // moved; a point whose step is not finite stays where it was. Adds to `evaluated` the steps it took at a point
     // (a converged point takes no more), the unit its caller charges.
-    bool refine(acb_ptr points, int64_t n, const std::vector<int64_t> &moving, int64_t goal_bits, uint64_t &evaluated,
+    bool refine(acb_ptr points, int64_t n, const std::vector<slong> &moving, int64_t goal_bits, uint64_t &evaluated,
                 unsigned max_steps) const;
 
   private:
@@ -213,5 +235,7 @@ class CompensatedCertificate {
     // Whether every coefficient ball's imaginary part is exactly zero (real_coefficients).
     bool real_ = false;
     int64_t scale_ = 0;
+    // The constructor's `omitted` times 2^-scale_, from above; 0 where none was given.
+    double omitted_ = 0;
 };
 } // namespace certpolysolve::detail

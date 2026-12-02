@@ -137,12 +137,14 @@ SolveState::Impl::DriverStep SolveState::Impl::finish_factor_pass(const cps_opti
     std::vector<const std::vector<Root> *> covers;
     for (const auto &g : factors)
         covers.push_back(&g->output_cover());
-    // The extracted point is part of the final cover too. In the standalone
-    // route it must keep a nearby factor active until their regions separate.
-    // Its zero radius makes the overlapping nonzero region the wider one;
-    // two exact coincident points would contradict coprime preparation.
+    // The extracted point is part of the final cover too, on every route (aggregate always adds it). It must keep a
+    // nearby factor active until their regions separate: a factor region that meets its own goal (an absolute
+    // tolerance) can still contain 0, and merging it with the point fails the accuracy goal. Until 29 November 2026
+    // only the standalone and budgeted routes tested it, and the forced methods stopped short of the goal with no
+    // reason (code review of 22 November 2026, S3). Its zero radius makes the overlapping nonzero region the wider
+    // one; two exact coincident points would contradict coprime preparation.
     std::vector<Root> zero_cover;
-    if ((policy.prepared_subdivision || heuristic_budget) && zero_order) {
+    if (zero_order) {
         zero_cover.push_back(exact_zero_point(zero_order));
         covers.push_back(&zero_cover);
     }
@@ -370,26 +372,17 @@ void SolveState::Impl::describe_coefficient_query() {
         trace << "; zero polynomial has no finite all-roots enumeration";
     if (result.progress.stop_reason == CPS_STOP_PRECISION) {
         // The bound of the square-free part, the product of the distinct factors (roots of different
-        // factors can be close too), when every factor has integer coefficients; Gaussian-rational and
-        // inexact inputs give none here. Computed only at this stop.
-        std::optional<SeparationBound> bound;
-        if (!factors.empty() &&
-            std::all_of(factors.begin(), factors.end(), [](const auto &f) { return f->kind == FactorState::Real; })) {
-            IntegerPolynomial product;
-            fmpz_poly_one(product.value());
-            for (const auto &f : factors)
-                fmpz_poly_mul(product.value(), product.value(), f->integer.value());
-            bound = separation_bound(product.value());
-        }
+        // factors can be close too) and x for a root at zero, when every factor has integer coefficients;
+        // Gaussian-rational and inexact inputs give none here. Computed only at this stop.
+        const auto bound = square_free_separation_bound(factors, zero_order, settings.exact_storage_limit());
         trace << "; " << precision_cap_note << settings.max_work_bits << " bits";
         if (bound) {
-            trace << "; by Mahler's bound the roots are more than 2^-" << bound->separation_bits
-                  << " apart and less than 2^" << bound->size_bits << " in size, so a cap of "
-                  << 2 * (bound->separation_bits + bound->size_bits + settings.bits)
-                  << " bits suffices to isolate them (cps_options_set_max_work_bits)";
-            // The same cap as a field (C14), saturating where the text's arithmetic would wrap.
+            // The cap as a field (C14), saturating; the text names the same number.
             result.sufficient_work_bits = resources::multiply(
                 resources::add(resources::add(bound->separation_bits, bound->size_bits), settings.bits), 2);
+            trace << "; by Mahler's bound the roots are more than 2^-" << bound->separation_bits
+                  << " apart and less than 2^" << bound->size_bits << " in size, so a cap of "
+                  << result.sufficient_work_bits << " bits suffices to isolate them (cps_options_set_max_work_bits)";
         }
     }
     if (heuristic_budget) {

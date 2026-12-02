@@ -18,6 +18,8 @@
 #include <limits>
 
 namespace certpolysolve::detail {
+// The top limb holds a binary64 mantissa and its rounding bits, and is read as a uint64_t.
+static_assert(FLINT_BITS == 64, "arf_to_binary64 is written for 64-bit limbs");
 inline double arf_to_binary64(const arf_t x, arf_rnd_t rnd) {
     constexpr int mantissa_bits = std::numeric_limits<double>::digits;
     constexpr int dropped = FLINT_BITS - mantissa_bits;  // the top limb's bits below a binary64 mantissa

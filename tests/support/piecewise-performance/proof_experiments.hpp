@@ -45,7 +45,7 @@ inline std::optional<Rectangle> rectangle(const d::RootModel &m,const d::Complex
     acb_sub(r.local_box.value(),r.root.box.value(),m.center.value(),bits);
     acb_div_arb(r.local_box.value(),r.local_box.value(),m.radius.value(),bits);
     arb_one(one.value());upper(distance.value(),r.local_box.value(),bits);
-    if(!arb_lt(distance.value(),one.value()) || (m.lower_index && acb_contains_zero(r.root.box.value())))return {};
+    if(!arb_lt(distance.value(),one.value()) || (m.divisor_index() && acb_contains_zero(r.root.box.value())))return {};
     for(size_t k=0;k<4;++k) {
         const auto &e=r.root.endpoints[k];
         d::Number(e.mantissa_text()+"@"+e.exponent_text()).enclose(endpoint.value(),bits);
@@ -144,7 +144,7 @@ inline bool derivative_disc(d::Root &root,const d::RootModel &model,const d::Com
     if(!arb_lt(point_norm.value(),unit.value()))return false;
     d::RealBall center_lower;
     lower(center_lower.value(),model.center.value(),bits);
-    if(model.lower_index && !arb_gt(center_lower.value(),model.radius.value()))return false;
+    if(model.divisor_index() && !arb_gt(center_lower.value(),model.radius.value()))return false;
     d::ComplexBall center,local,value,derivative;
     acb_mul_arb(center.value(),point.value(),model.radius.value(),bits);
     acb_add(center.value(),center.value(),model.center.value(),bits);acb_get_mid(center.value(),center.value());

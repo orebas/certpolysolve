@@ -466,6 +466,11 @@ std::optional<ProgramRouteState::Controller::FinalStatus> ProgramRouteState::Con
     }
     const bool stopped = termination == CPS_CANCELLED || termination == CPS_WORK_LIMIT;
     const auto header = "the output is a product of " + std::to_string(factors->size()) + " distinct factors";
+    // The lift's answer: a cover that meets the goal is a success whatever stopped a factor (I2, as iterate's final
+    // status), so a goal met by the global cover or the united covers is never published with a stop.
+    const auto final_status = [&](bool limited) {
+        return result.goal_met ? FinalStatus(CPS_STOP_NONE, CPS_SUCCESS, false) : FinalStatus(stop, termination, limited);
+    };
     if (!refused && stopped) {
         // A budget, a time limit or a cancellation. A factor not reached, or the roots an incomplete
         // cover leaves out, may lie in any solved factor's region (a root shared with it), and those
@@ -487,14 +492,14 @@ std::optional<ProgramRouteState::Controller::FinalStatus> ProgramRouteState::Con
             header + ", " + std::to_string(solved) + " of them solved before the stop" +
             (all_placed ? ", their covers united" : ", so the answer is the global cover (not every root placed)") +
             notes;
-        return FinalStatus(stop, termination, false);
+        return final_status(false);
     }
     if (!refused && complete && degrees == route.preparation.degree && disjoint(united)) {
         result.roots = std::move(united);
         result.complete = complete;
         result.goal_met = complete && goal(result.roots, std::max<uint64_t>(64, result.work_bits));
         route.product_note = header + ", each solved alone and its cover lifted" + notes;
-        return FinalStatus(stop, termination, termination == CPS_PRECISION_LIMIT);
+        return final_status(termination == CPS_PRECISION_LIMIT);
     }
     // A program's answer is complete from its global cover on, so only a stop before a factor's
     // preparation leaves its cover incomplete, and every factor's stop is the lift's (above): what

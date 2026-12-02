@@ -143,10 +143,22 @@ inline constexpr double real_line_seed_min_cell_fraction = 0.5;
 // Proposal resolution: an unresolved cluster's centre is added to the old
 // centre at min(this, working precision / 2) bits.
 inline constexpr slong global_centering_bits = 1024;
+// And no finer than an absolute grid of 2^-this of the unresolved approximations' spread about their centre: the
+// later centring moves the origin into the unresolved group, and a centre finer than the group's own extent buys
+// nothing, while each bit of its denominator costs about degree bits in every coefficient of the exact translate (on
+// the corpus of 1 December 2026, 432 s in 88 re-centrings at 677 to 1,031 bits). 8 bits keep the centre within
+// 2^-8 of the spread of where the iteration put the group, far inside the group's own scale.
+inline constexpr slong recenter_spread_bits = 8;
 // Proposal resolution: exact centres are rounded to this many significant
 // bits, a low-denominator dyadic that keeps the exact translation cheap
 // (coefficient growth is about degree x centre bits).
 inline constexpr slong initial_center_bits = 8;
+// Working precision of the ball sums that predict, before an exact centring is built, whether the height rules can
+// keep it (translate_lower_bounds, centering.hpp). Only a coefficient's binary exponent is read, so the precision
+// need only exceed the cancellation in the coefficient that shows the refusal, and a translate that is refused
+// keeps a coefficient near the original's largest, which cancels little. Two words, as the constant term's evaluation
+// uses (translated_height_lower_bound). Where it is not enough the translate is built and judged as before.
+inline constexpr slong centering_preview_bits = 128;
 // Proposal resolution: the same for local restart centres.
 inline constexpr slong local_center_bits = 32;
 // Scheduling quantum and cost unit: the classical candidate stage runs at

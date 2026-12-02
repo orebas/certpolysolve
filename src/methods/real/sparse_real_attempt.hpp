@@ -138,7 +138,10 @@ class SparseRealAttempt {
                             std::vector<Root> &roots, slong &work) {
         constexpr slong guard_bits = 64;
         constexpr slong isolation_first_goal = 1;
-        const slong first_goal = o.goal == CPS_ROOT_ISOLATION ? isolation_first_goal : static_cast<slong>(o.bits) + 5;
+        // The caller's bits and 5 more, saturated (precision_sum): within 5 of 2^63 a plain sum wrapped negative and
+        // passed the cap test; saturated it exceeds the cap (real_sign_cap, at most 2^62 - 1) and the root is refused.
+        const slong first_goal =
+            o.goal == CPS_ROOT_ISOLATION ? isolation_first_goal : resources::precision_sum(o.bits, 5);
         const slong cap = real_sign_cap(o);
         const bool exact = arb_equal(root.low.value(), root.high.value());
         for (slong goal = first_goal;; goal = resources::precision_product(goal, 2)) {

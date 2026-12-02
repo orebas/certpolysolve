@@ -6,18 +6,35 @@
 #include "methods/piecewise/piecewise_state.hpp"
 #include "methods/piecewise/finishing/piecewise_finisher_source.hpp"
 #include "methods/piecewise/piecewise_points.hpp"
+#include "methods/piecewise/piecewise_search_starts.hpp"
 #include "core/dovetail.hpp"
 #include "core/telemetry.hpp"
 #include "core/wide_int.hpp"
 #include <bit>
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <numbers>
 
 
 namespace certpolysolve::detail {
+namespace {
+// The share of a round's counted work that deflated discovery may spend where the round still owned new roots
+// (seed_round_discovery; PiecewiseRootConfig::deflation_early_share). An eighth, from a sweep of the share over the
+// 44 inputs of the corpus's forced-piecewise list and of the hard panel on which a search runs (20 November 2026):
+// - a search that seeds nothing costs its share. On the resultant of degree 769 it is 6.7% of the solve's counted
+//   work and 0.37 s of 3.3 s at an eighth (its evaluations and sums take about 1.3 times what they are charged),
+//   3.4% at a sixteenth, and a third of the solve at the full allowance;
+// - a search that its share cuts off is lost, since a rung is searched once. At a thirty-second a Chebyshev input
+//   of degree 40 takes two rounds more, 1.5 times the work; at a sixty-fourth a resultant of degree 2,500 takes
+//   6.8 times.
+// No input of the 44 does more work at a sixteenth than at an eighth. The eighth is kept for its distance from the
+// second kind of loss, which is the larger. With the finisher's tier off the share changes no input's work at all.
+constexpr double deflation_early_share = 1.0 / 8;
+} // namespace
 
 bool PiecewiseRootState::Impl::needed_candidate(size_t i) {
+    if (dropped(i)) return false;
     if (guards.contains(round_points[i].value())) return false;
     if (config.owned_only_after_discovery && discovered()) {
         const auto id = owner_of(i);
@@ -30,17 +47,21 @@ bool PiecewiseRootState::Impl::needed_candidate(size_t i) {
     }
     return supplied || !seed_guards.contains(round_points[i].value(), i);
 }
-void PiecewiseRootState::Impl::seed_missing_roots(const cps_options &o) {
+void PiecewiseRootState::Impl::seed_missing_roots(const cps_options &o, double share, bool keep_unsettled) {
     const uint64_t owned = ownership->count();
     if (owned >= static_cast<uint64_t>(degree)) return;
+    // An observer (the worker's progress) sees each run of the search between these two phases.
+    if (config.observe) config.observe(stats, "search-start");
     StageTimer timer(stats.deflation_ns);
     ++stats.deflation_rounds;
-    const double budget = counted_work(stats.work) - round_start_work;
+    const double budget = share * (counted_work(stats.work) - round_start_work);
     const double start_work = counted_work(stats.work);
     if (!deflation_source)
         deflation_source = std::make_unique<PiecewiseFinisherSource>(std::vector<Coefficient>(
             input.coefficients.begin() + static_cast<ptrdiff_t>(zeros),
-            input.coefficients.begin() + static_cast<ptrdiff_t>(length)), stats);
+            input.coefficients.begin() + static_cast<ptrdiff_t>(length)), stats, false,
+            config.finisher_preparation_measured ? PiecewiseFinisherSource::measured_preparation_operations :
+                                                   PiecewiseFinisherSource::established_preparation_operations);
     using Complex = std::complex<double>;
     struct TwoPart { Complex high, low; };
     Float residual;
@@ -84,10 +105,17 @@ void PiecewiseRootState::Impl::seed_missing_roots(const cps_options &o) {
         return mag_is_zero(magnitude.value()) ? -std::numeric_limits<double>::infinity()
                                               : mag_get_d_log2_approx(magnitude.value());
     };
+    // PiecewiseRootConfig::search_polygon_starts: log2 |c_k| for k = 0 .. degree, kept from the bound's loop.
+    std::vector<double> magnitudes;
+    if (config.search_polygon_starts)
+        magnitudes.assign(static_cast<size_t>(degree) + 1, -std::numeric_limits<double>::infinity());
     const double leading = log2_magnitude(degree);
+    if (!magnitudes.empty()) magnitudes[static_cast<size_t>(degree)] = leading;
     double log2_bound = -std::numeric_limits<double>::infinity();
     for (slong k = 1; k <= degree; ++k) {
-        const double ratio = log2_magnitude(degree - k) - leading - (k == degree ? 1 : 0);
+        const double at = log2_magnitude(degree - k);
+        if (!magnitudes.empty()) magnitudes[static_cast<size_t>(degree - k)] = at;
+        const double ratio = at - leading - (k == degree ? 1 : 0);
         log2_bound = std::max(log2_bound, ratio / static_cast<double>(k));
     }
     if (!std::isfinite(log2_bound)) return;
@@ -99,19 +127,66 @@ void PiecewiseRootState::Impl::seed_missing_roots(const cps_options &o) {
     std::vector<bool> converged(missing, false), stopped(missing, false), limited(missing, false);
     std::vector<double> nearest(missing, std::numeric_limits<double>::infinity());
     const double golden_angle = std::numbers::pi * (3 - std::sqrt(5.0));
-    for (size_t i = 0; i < missing; ++i) {
-        const auto start = std::polar(radius, golden_angle * (static_cast<double>(i) + 0.5));
+    // PiecewiseRootConfig::search_resume: the points an earlier run left moving come first. One that has since
+    // entered an owned region or a final guard is dropped (its root is held); of the rest, those farthest from
+    // every held root, relative to their modulus, are kept where more are left than roots are missing (a point
+    // near a held root is most likely moving to it). The circle's points fill what is left. A guide: where a
+    // point starts decides nothing that is proved.
+    size_t resumed = 0;
+    if (config.search_resume && !search_points.empty()) {
+        std::vector<std::pair<double, size_t>> order;
+        for (size_t k = 0; k < search_points.size(); ++k) {
+            const acb_srcptr z = search_points[k].value();
+            if (!acb_is_finite(z) || ownership->containing(z) || guards.contains(z)) continue;
+            const TwoPart part = two_part(z);
+            double gap = std::numeric_limits<double>::infinity();
+            for (const auto &h : held) gap = std::min(gap, std::abs(difference(part, h)));
+            stats.work.interactions += static_cast<double>(held.size());
+            const double modulus = std::abs(part.high);
+            order.emplace_back(modulus > 0 ? gap / modulus : gap, k);
+        }
+        std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        for (const auto &[gap, k] : order) {
+            if (resumed == missing) break;
+            acb_set(points[resumed].value(), search_points[k].value());
+            parts[resumed] = two_part(points[resumed].value());
+            ++resumed;
+        }
+        stats.search_resumed_points += resumed;
+    }
+    search_points.clear();
+    // PiecewiseRootConfig::search_polygon_starts: the points not resumed start on the Newton polygon's circles, as
+    // many on each as roots are missing there (piecewise_search_starts.hpp), at the same golden-angle steps; on the
+    // circle of Fujiwara's bound where the polygon has no edge.
+    std::vector<double> start_radius(missing, radius);
+    if (!magnitudes.empty() && missing > resumed) {
+        const auto circles = newton_polygon_circles(magnitudes);
+        if (!circles.empty()) {
+            std::vector<std::pair<double, double>> held_moduli;
+            held_moduli.reserve(held.size());
+            for (size_t j = 0; j < held.size(); ++j) held_moduli.emplace_back(std::log2(std::abs(held[j].high)), weights[j]);
+            const auto counts = polygon_start_counts(circles, held_moduli, missing - resumed);
+            size_t at = resumed;
+            for (size_t c = 0; c < circles.size(); ++c)
+                for (size_t k = 0; k < counts[c]; ++k) start_radius[at++] = std::exp2(circles[c].log2_radius);
+            stats.search_polygon_points += missing - resumed;
+        }
+    }
+    for (size_t i = resumed; i < missing; ++i) {
+        const auto start = std::polar(start_radius[i], golden_angle * (static_cast<double>(i - resumed) + 0.5));
         acb_set_d_d(points[i].value(), start.real(), start.imag());
         parts[i] = two_part(points[i].value());
     }
     ComplexBall value, derivative, newton, denominator, sum, correction;
     RealBall size, step;
+    bool cut_off = false;
     for (uint64_t sweep = 0; sweep < heuristics::initial_sweep_allowance; ++sweep) {
         bool active = false;
         for (size_t i = 0; i < missing; ++i) {
             if (converged[i] || stopped[i]) continue;
             if (o.cancelled() || counted_work(stats.work) - start_work > budget) {
                 sweep = heuristics::initial_sweep_allowance;
+                cut_off = !o.cancelled();
                 break;
             }
             active = true;
@@ -152,6 +227,20 @@ void PiecewiseRootState::Impl::seed_missing_roots(const cps_options &o) {
         ++stats.deflation_sweeps;
         if (!active) break;
     }
+    search_cut_offs = cut_off ? search_cut_offs + 1 : 0;
+    // PiecewiseRootConfig::search_resume: a run that its budget ended keeps the points still moving for the next.
+    if (config.search_resume && cut_off && !keep_unsettled)
+        for (size_t i = 0; i < missing; ++i)
+            if (!converged[i] && !stopped[i] && acb_is_finite(points[i].value())) {
+                search_points.push_back(points[i]);
+                ++stats.search_kept_points;
+            }
+    // cluster_jets' call: a point still moving when the sweeps or the budget ended is about where a missing root
+    // is too, and is kept as a point stopped at the round's resolution is (one seed a place).
+    if (keep_unsettled)
+        for (size_t i = 0; i < missing; ++i)
+            if (!converged[i] && !stopped[i] && acb_is_finite(points[i].value()) && std::isfinite(nearest[i]))
+                stopped[i] = limited[i] = true;
     // A converged point seeds its root unless an owner, a final guard or an
     // earlier seed of this call (within the model's resolution) has it. A
     // point stopped at the round's resolution only says a missing root is
@@ -160,7 +249,9 @@ void PiecewiseRootState::Impl::seed_missing_roots(const cps_options &o) {
     // unresolved cluster gets one seed, not one per free point and rung.
     std::vector<ComplexBall> added;
     std::vector<TwoPart> earlier;
-    for (const auto k : limited_seeds) earlier.push_back(two_part(carried[k].value()));
+    // A seed since dropped as a copy of a held root (drop_held_copies) stands for no missing root.
+    for (const auto k : limited_seeds)
+        if (!dropped(k)) earlier.push_back(two_part(carried[k].value()));
     RealBall gap, tolerance;
     for (const bool resolution_limited : {false, true}) {
         for (size_t i = 0; i < missing; ++i) {
@@ -193,6 +284,7 @@ void PiecewiseRootState::Impl::seed_missing_roots(const cps_options &o) {
             ++stats.deflation_seeds;
         }
     }
+    if (config.observe) config.observe(stats, "search-complete");
 }
 PiecewiseRootState::Impl::RoundStep PiecewiseRootState::Impl::finish_round(const cps_options &o) {
     observe_population(false);
@@ -202,7 +294,19 @@ PiecewiseRootState::Impl::RoundStep PiecewiseRootState::Impl::finish_round(const
         stats.final_accurate_count = covered;
         config.observe(stats, "round-complete");
     }
+    // PiecewiseRootConfig::stall_exit: a round after the first that covered no new root ends the attempt, as the
+    // regime exit does (the owner hands the input on), before this round's end seeds or offers anything more.
+    if (config.stall_exit && config.regime_exit && !config.axis_only && stats.rounds >= 2 && covered <= stall_covered) {
+        ++stats.regime_exits;
+        ++stats.stall_exits;
+        return RoundStep::Stop;
+    }
+    stall_covered = covered;
     models.reset();
+    if (residual_due()) {
+        const auto step = finish_residual(o);
+        if (step != RoundStep::Continue) return step;
+    }
     if (config.axis_only) axis->finish_round(o, result.roots);
     if (config.axis_only && (finished() || (config.axis_rounds && stats.rounds >= config.axis_rounds)))
         return RoundStep::Stop;
@@ -211,8 +315,21 @@ PiecewiseRootState::Impl::RoundStep PiecewiseRootState::Impl::finish_round(const
         searched_precision = precision;
     }
     force_reseed = false;
+    const size_t pool_before = carried.size();
+    const uint64_t searches_before = stats.deflation_rounds;
     const bool seeded = seed_round_discovery(o);
     schedule_next_round(o, seeded);
+    collect_shortfalls = false;
+    // After the next round is chosen: what a jet refuses takes no part in that choice (piecewise_clusters.cpp).
+    const bool searched = stats.deflation_rounds > searches_before;
+    if (rung_price) {
+        // The caller can pause between the four price units. The ordinary post-search jets run exactly once.
+        rung_price->first_seed = pool_before;
+        rung_price->searched = searched;
+    } else {
+        if (!owner_shortfalls.empty()) decltype(owner_shortfalls){}.swap(owner_shortfalls);
+        cluster_jets(o, pool_before, searched);
+    }
     return RoundStep::Continue;
 }
 
@@ -230,7 +347,20 @@ bool PiecewiseRootState::Impl::seed_round_discovery(const cps_options &o) {
         deflated_model_bits = model_bits;
         deflated_precision = precision;
         const uint64_t seeds_before = stats.deflation_seeds;
-        seed_missing_roots(o);
+        // PiecewiseRootConfig::deflation_early_share: what the search may spend depends on why it runs. Where the
+        // round owned no new root it is the only way on, and it may spend what the round spent, as always. Where
+        // the round did own new roots and the search runs because every owned root is at the goal, the next round
+        // would go on discovering without it: the search is a shortcut, and gets a share of the round's work.
+        const bool stalled = ownership->count() == previous_discovery;
+        double share = stalled || !config.deflation_early_share ? 1.0 : deflation_early_share;
+        // PiecewiseRootConfig::deflation_share_follows_density: twice that where this round halved a ring's charts.
+        if (share < 1.0 && config.deflation_share_follows_density && config.divisor_half_charts &&
+            stats.divisor_models > round_start_divisor_models)
+            share *= 2;
+        // PiecewiseRootConfig::search_share_growth: twice the share for each run cut off in a row before this one.
+        if (config.search_share_growth && share < 1.0)
+            share = std::min(1.0, std::ldexp(share, static_cast<int>(std::min<uint32_t>(search_cut_offs, 16))));
+        seed_missing_roots(o, share);
         seeded = stats.deflation_seeds > seeds_before;
     }
     return seeded;
@@ -286,10 +416,10 @@ void PiecewiseRootState::Impl::schedule_next_round(const cps_options &o, bool se
             if (config.predicted_refinement && discovered() && skip_doubled_rung(refused_bits, o)) {
                 model_bits = resources::precision_product(model_bits, 2);
                 ++stats.predicted_rungs_skipped;
+            } else if (collect_shortfalls && !unfinished_owners.empty()) {
+                begin_rung_price(refused_bits, o);
             }
-            precision = clamped_rung(std::max(precision,
-                resources::precision_sum(
-                    resources::precision_sum(resources::precision_product(model_bits, 2), o.bits), 64)), o);
+            precision = clamped_rung(std::max(precision, piecewise_rung_precision(o.bits, model_bits)), o);
         }
     }
 }
@@ -304,7 +434,9 @@ bool PiecewiseRootState::Impl::skip_doubled_rung(slong refused_bits, const cps_o
     if (!refused) return false;
     // Exact: covered <= (doubled / quadrupled) refused is covered x quadrupled <= doubled x refused, the two rungs'
     // arithmetic precisions being integers.
-    const auto arithmetic = [&](uint64_t bits) { return 2 * bits + o.bits + 64; };
+    const auto arithmetic = [&](uint64_t bits) {
+        return static_cast<uint64_t>(piecewise_rung_precision(o.bits, static_cast<slong>(bits)));
+    };
     const auto model_bits = static_cast<uint64_t>(refused_bits);
     const uint64_t doubled = arithmetic(2 * model_bits), quadrupled = arithmetic(4 * model_bits);
     return uint128{covered_by_doubling} * quadrupled <= uint128{doubled} * refused;
@@ -312,6 +444,8 @@ bool PiecewiseRootState::Impl::skip_doubled_rung(slong refused_bits, const cps_o
 void PiecewiseRootState::Impl::start_round(const cps_options &o) {
     StageTimer timer(stats.setup_ns);
     ++stats.rounds;
+    collect_shortfalls = stats.rounds == 1 && model_bits == piecewise_initial_model_bits &&
+                         supports_partial_refinement(o);
     recovery_interrupted = false;
     if (config.axis_only) {
         if (!axis)
@@ -328,6 +462,9 @@ void PiecewiseRootState::Impl::start_round(const cps_options &o) {
     previous_improvements = stats.candidate_improvements;
     previous_discovery = ownership ? ownership->count() : 0;
     round_start_work = counted_work(stats.work);
+    round_start_construction = construction_work(stats.work);
+    round_start_divisor_models = stats.divisor_models;
+    round_end_cohort = false;
     stats.certificate.round_model_shortfall_bits = 0;
     stats.certificate.round_shortfall_log2.fill(0);
     // Hints used in an earlier round can still explain a missing root.
@@ -354,6 +491,14 @@ void PiecewiseRootState::Impl::start_round(const cps_options &o) {
         acb_poly_set_coeff_acb(polynomial.value(), j, coefficient.value());
     }
     stats.work.enclosures += static_cast<double>(degree + 1) * operation_weight(precision);
+    // The round's models work toward this call's goal (PiecewiseRootConfig::divisor_goal_rows).
+    PiecewiseRootConfig model_config = config;
+    model_config.model_goal_bits = o.bits;
+    // Where the finisher's binary64 tier does not certify this goal (goal_rows_tier_bits), or there is no tier,
+    // every root the rows spare the finisher is a ball evaluation of the input at the round's precision: no band is
+    // too short for the rows.
+    if (!(config.source_finisher && config.finisher_binary64) || o.bits > goal_rows_tier_bits)
+        model_config.goal_rows_min_terms = 0;
     models = std::make_unique<PiecewiseModelCursor>(polynomial.value(), model_bits, precision, stats,
         [this](const RootModel &model) {
             // C1: only the charts centred on the axis (|Im c| well below the radius: sector 0 and S/2; a
@@ -373,12 +518,12 @@ void PiecewiseRootState::Impl::start_round(const cps_options &o) {
             if (!pool_ready || force_reseed) return true;
             for (auto i : point_index->query(model))
                 if (config.owned_only_after_discovery && discovered() ? needed_candidate(i) :
-                    !guards.contains(round_points[i].value())) return true;
+                    (!dropped(i) && !guards.contains(round_points[i].value()))) return true;
             return false;
-        }, config);
-    (void)o;
+        }, model_config);
 }
-void PiecewiseRootState::Impl::prepare_model(const RootModel &model, const cps_options &o) {
+void PiecewiseRootState::Impl::prepare_model(const RootModel &model, const cps_options &o, bool fresh,
+                                             const std::vector<size_t> *chosen) {
     const slong local_degree = acb_poly_degree(model.polynomial.value());
     if (local_degree < 1) return;
     if (config.axis_only) {
@@ -397,9 +542,12 @@ void PiecewiseRootState::Impl::prepare_model(const RootModel &model, const cps_o
     if (count && *count == 1) ++stats.one_root_models;
     else if (count) ++stats.other_counted_models;
     std::vector<size_t> selected;
-    if (point_index) for (auto i : point_index->query(model))
+    if (chosen) {
+        for (auto i : *chosen)
+            if (i < carried.size() && !dropped(i) && !guards.contains(carried[i].value())) selected.push_back(i);
+    } else if (point_index) for (auto i : point_index->query(model))
         if (needed_candidate(i)) selected.push_back(i);
-    bool reseed = !supplied && (!pool_ready || force_reseed || local_degree == 2 ||
+    bool reseed = !supplied && (fresh || !pool_ready || force_reseed || local_degree == 2 ||
         (count && *count > selected.size() && selected.empty()));
     if (reseed && ownership) {
         bool accounted = discovered();
@@ -410,7 +558,7 @@ void PiecewiseRootState::Impl::prepare_model(const RootModel &model, const cps_o
             arb_set_arf(distance.value(), lower.value());
             // A removed monomial must have no zero in this chart before a
             // model's Rouche count is an original-factor count.
-            if (!model.lower_index || arb_gt(distance.value(), model.radius.value()))
+            if (!model.divisor_index() || arb_gt(distance.value(), model.radius.value()))
                 accounted = ownership->singletons() && ownership->contained_in(model, precision) == *count;
         }
         if (accounted) { reseed = false; ++stats.counted_discovery_retired; }
@@ -424,7 +572,7 @@ void PiecewiseRootState::Impl::prepare_model(const RootModel &model, const cps_o
     {
         StageTimer timer(stats.local_solve_ns);
         for (auto i : selected) {
-            observe_selection(model, i);
+            if (!chosen) observe_selection(model, i);
             owners[static_cast<size_t>(pending_count)] = i;
             acb_sub((*pending)[pending_count], carried[i].value(), model.center.value(), precision);
             acb_div_arb((*pending)[pending_count], (*pending)[pending_count], model.radius.value(), precision);
@@ -442,7 +590,8 @@ void PiecewiseRootState::Impl::prepare_model(const RootModel &model, const cps_o
         }
     }
 }
-void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const cps_options &o, slong i) {
+void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const cps_options &o, slong i,
+                                                uint64_t *interior_failures) {
     candidate_jet.clear();
     const auto seed_before = stats.seed_certificate_ns, final_before = stats.final_certificate_ns;
     size_t owner = owners[static_cast<size_t>(i)];
@@ -454,7 +603,9 @@ void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const c
     acb_add(point.value(), point.value(), model.center.value(), precision);
     acb_get_mid(point.value(), point.value());
     if (!acb_is_finite(point.value())) return;
-    if (guards.contains(point.value())) { ++stats.retired_points; return; }
+    // The carried candidate this attempt polished, if any (a fresh proposal has none yet; `owner` may change below).
+    const size_t polished = owner;
+    if (guards.contains(point.value())) { ++stats.retired_points; drop_held_copy(polished); return; }
     size_t owned = PiecewiseOwnership::none;
     if (ownership) {
         owned = owner_of(owner);
@@ -469,6 +620,7 @@ void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const c
             other && ownership->proof(*other).count == 1 &&
             (owner == new_owner || owner_candidate[*other] != owner)) {
             ++stats.owned_proposals_retired;
+            drop_held_copy(polished);
             return;
         }
     }
@@ -478,7 +630,9 @@ void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const c
         const size_t id = owner == new_owner ? carried.size() : owner;
         candidate_id = id;
         if (owned == PiecewiseOwnership::none && seed_guards.contains(point.value(), id)) {
-            ++stats.seed_retired; return;
+            ++stats.seed_retired;
+            drop_held_copy(polished);
+            return;
         }
         Root coarse;
         ChartFailure reason = ChartFailure::Candidate;
@@ -560,10 +714,54 @@ void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const c
         StageTimer timer(stats.certification_ns);
         StageTimer observed(stats.final_certificate_ns);
         ++stats.proposals;
-        certified = certify_root_model(root, model, (*pending)[i], o, precision, &failure, &stats.certificate,
-                                       &correction_log2,
-                                       (config.observe_candidate || config.observe_snapshot) ? &diagnostic : nullptr,
-                                       0, false, &stats.work.certificate, &candidate_jet);
+        bool higher_orders_impossible = false;
+        const slong degree = acb_poly_degree(model.polynomial.value());
+        const slong short_order = std::min(degree, o.absolute_tolerance.zero() ?
+            certificate_jet_order : guard_jet_order);
+        const bool consider_full_jet = config.counted_cluster_certificate && o.goal == CPS_ROOT_APPROXIMATION &&
+            degree > short_order;
+        const size_t priced_owner = collect_shortfalls && !unfinished_owners.empty() ?
+            owner_of(candidate_id) : PiecewiseOwnership::none;
+        const auto certify_final = [&](const cps_options &query, slong order, ChartCertificateDiagnostic *details) {
+            const auto shrinks = stats.certificate.radius_shrinks;
+            uint64_t shortfall = 0;
+            const bool passed = certify_root_model(root, model, (*pending)[i], query, precision, &failure,
+                &stats.certificate, &correction_log2, details, order, false, &stats.work.certificate, &candidate_jet,
+                consider_full_jet ? &higher_orders_impossible : nullptr,
+                priced_owner != PiecewiseOwnership::none ? &shortfall : nullptr);
+            if (priced_owner != PiecewiseOwnership::none) note_shortfall(priced_owner, passed, failure, shortfall);
+            if (order > certificate_jet_order) {
+                // The ordinary short-jet meter treats the count-order loop as
+                // constant size. A full jet has up to d comparisons each of
+                // d terms on every tried rectangle; charge that extra loop.
+                const double length = static_cast<double>(order)+1;
+                stats.work.certificate.bounds += length*length*
+                    static_cast<double>(1+stats.certificate.radius_shrinks-shrinks)*operation_weight(precision);
+            }
+            return passed;
+        };
+        certified = certify_final(o, 0, (config.observe_candidate || config.observe_snapshot) ? &diagnostic : nullptr);
+        // A cubic final jet cannot count more than three roots. A larger
+        // cluster need not yet have a guard. Double the number of Taylor
+        // entries, capped by model degree, until the predicate succeeds or
+        // excludes all higher counts. A short additional prefix may suffice
+        // even when the whole model is large. Cached prefixes are reused;
+        // recomputing longer ones still sums to O(d^2) formation work over
+        // this geometric ladder, as do the all-order comparisons per rectangle.
+        // The ordinary individual-root path is unchanged.
+        slong final_order = 0;
+        slong order = short_order;
+        while (consider_full_jet && !certified && !higher_orders_impossible &&
+               failure != ChartFailure::Domain && order < degree && !o.cancelled()) {
+            // Equivalent to min(degree, 2*order+1), without an overflowing
+            // intermediate. order < degree also makes order+1 representable.
+            order += std::min(order + 1, degree - order);
+            final_order = order;
+            ++stats.cluster_certificate_attempts;
+            certified = certify_final(o, final_order,
+                (config.observe_candidate || config.observe_snapshot) ? &diagnostic : nullptr);
+            if (certified) ++stats.cluster_certificate_proofs;
+        }
         if (o.cancelled()) return;
         if (config.observe_certificate) {
             StageTimer timer(stats.diagnostic_ns);
@@ -588,9 +786,7 @@ void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const c
                     tighter.bits + 8 > static_cast<uint64_t>(precision - 32)) break;
                 tighter.bits += 8;
                 ++stats.overlap_attempts;
-                certified = certify_root_model(root, model, (*pending)[i], tighter, precision,
-                                               &failure, &stats.certificate, &correction_log2, nullptr, 0, false,
-                                               &stats.work.certificate, &candidate_jet);
+                certified = certify_final(tighter, final_order, nullptr);
                 if (o.cancelled()) return;
             }
             if (certified && !index.overlaps(root, result.roots)) ++stats.overlap_resolved;
@@ -598,6 +794,7 @@ void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const c
     }
     raw_failure = certified ? -1 : static_cast<int>(failure);
     if (!certified) {
+        if (interior_failures && failure != ChartFailure::Domain) ++*interior_failures;
         bool improved = false;
         if (candidate_id != new_owner &&
             !std::isnan(correction_log2) && correction_log2 < std::numeric_limits<double>::infinity()) {
@@ -629,7 +826,19 @@ void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const c
     ++stats.certificates;
     {
         StageTimer timer(stats.deduplication_ns);
-        if (index.overlaps(root, result.roots)) { ++stats.duplicates; observe_candidate(false, false); return; }
+        if (index.overlaps(root, result.roots)) {
+            ++stats.duplicates;
+            // A copy only where the two certificates identify the same roots (equal counts, one rectangle inside
+            // the other): rectangles that merely overlap may hold different roots, and this candidate may be the
+            // only lead to its own.
+            if (index.overlaps(root, result.roots, [&](size_t existing) {
+                    const auto &other = result.roots[existing];
+                    return other.count == root.count &&
+                        (contains_rectangle(other, root) || contains_rectangle(root, other));
+                })) drop_held_copy(polished);
+            observe_candidate(false, false);
+            return;
+        }
         if (root.count > static_cast<uint64_t>(result.degree) - covered)
             throw std::logic_error("piecewise certificates exceed input degree");
         covered += root.count;
@@ -653,7 +862,8 @@ void PiecewiseRootState::Impl::process_candidate(const RootModel &model, const c
     }
     publish_reflection();
 }
-void PiecewiseRootState::Impl::process_pending(const RootModel &model, const cps_options &o) {
+void PiecewiseRootState::Impl::process_pending(const RootModel &model, const cps_options &o,
+                                              uint64_t *interior_failures) {
     if (!pending_polished) {
         std::vector<uint64_t> owner_counts;
         if (config.observe_polish || config.observe_owned_refinement) {
@@ -677,7 +887,7 @@ void PiecewiseRootState::Impl::process_pending(const RootModel &model, const cps
     }
     while (pending_cursor < pending_count && !o.cancelled()) {
         const slong i = pending_cursor;
-        process_candidate(model, o, i);
+        process_candidate(model, o, i, interior_failures);
         // A cancelled proof leaves this item pending. Published proofs and
         // owned candidates remain usable when the same session resumes.
         if (o.cancelled()) break;
