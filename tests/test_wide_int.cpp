@@ -352,6 +352,37 @@ void binary_cases(Operand a, Operand b) {
     if (b.low != 0)
         check(ua / b.low == ua / UInt128(b.low) && ua % b.low == ua % UInt128(b.low), "unsigned / uint64", a.low,
               a.high);
+    // Signed division toward zero (not by zero, nor the most negative value by -1, both undefined for the native type),
+    // a layer of signs over the unsigned division checked above on every pair: on one pair in 4, the quotient q is the
+    // truncated one exactly when r = a - q b has the dividend's sign and is smaller than the divisor in size (and, below,
+    // it is the native type's); on one pair in 16, the remainder operator, the compound forms, and a divisor of 64 bits
+    // converted at the operator (piecewise_recenter.cpp's (step * span + 3) / 4). The pairs are chosen by a hash of the
+    // operands' bits. A portable division is a loop of 128 steps: with all of these on every pair the test took 143 s
+    // in the sanitizer build, past its limit of 120 s (82 s before division existed).
+    const Int128 lowest = Int128(1) << 127;
+    const std::uint64_t pick = (a.low ^ a.high * 0x9E3779B97F4A7C15ull ^ b.low * 0xC2B2AE3D27D4EB4Full ^ b.high) >> 60;
+    const bool divisible = (pick & 3) == 0 && sb != Int128(0) && !(sa == lowest && sb == Int128(-1));
+    Int128 q, r;
+    if (divisible) {
+        q = sa / sb;
+        r = sa - q * sb;
+        const UInt128 size_r = UInt128(r < Int128(0) ? -r : r), size_b = UInt128(sb < Int128(0) ? -sb : sb);
+        check((r == Int128(0) || (r < Int128(0)) == (sa < Int128(0))) && size_r < size_b, "signed /", a.low, a.high);
+    }
+    if (pick == 0) {
+        if (divisible) {
+            check(sa % sb == r, "signed %", a.low, a.high);
+            Int128 f = sa;
+            f /= sb;
+            check(f == q, "signed /=", a.low, a.high);
+            f = sa;
+            f %= sb;
+            check(f == r, "signed %=", a.low, a.high);
+        }
+        if (signed_low != 0 && !(sa == lowest && signed_low == -1))
+            check(sa / signed_low == sa / Int128(signed_low) && sa % signed_low == sa % Int128(signed_low),
+                  "signed / int64", a.low, a.high);
+    }
 #ifdef __SIZEOF_INT128__
     const NativeU na = native_unsigned(a.low, a.high), nb = native_unsigned(b.low, b.high);
     const NativeS ma = native_signed(a.low, a.high), mb = native_signed(b.low, b.high);
@@ -367,6 +398,7 @@ void binary_cases(Operand a, Operand b) {
     check(same(sa + sb, static_cast<NativeS>(static_cast<NativeU>(ma) + static_cast<NativeU>(mb))), "signed +, native", a.low, a.high);
     check(same(sa - sb, static_cast<NativeS>(static_cast<NativeU>(ma) - static_cast<NativeU>(mb))), "signed -, native", a.low, a.high);
     check(same(sa * sb, static_cast<NativeS>(static_cast<NativeU>(ma) * static_cast<NativeU>(mb))), "signed *, native", a.low, a.high);
+    if (divisible) check(same(q, ma / mb) && same(r, ma % mb), "signed / and %, native", a.low, a.high);
     // Where the product fits, the signed native product itself.
     if (a.high == 0 && a.low < (std::uint64_t{1} << 62) && b.high == 0 && b.low < (std::uint64_t{1} << 62))
         check(same(sa * sb, ma * mb), "signed * in range, native", a.low, a.high);

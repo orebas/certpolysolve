@@ -4,8 +4,10 @@
 // it uses neither the candidate evaluator nor an interaction tree.
 #include "internal.hpp"
 #include "core/heuristics.hpp"
+#include "input/program/program.hpp"
 #include "numeric/candidates/candidates.hpp"
 #include "numeric/candidates/machine_candidates.hpp"
+#include "numeric/candidates/program_candidates.hpp"
 #include <certpolysolve/certpolysolve.hpp>
 #include <cmath>
 #include <complex>
@@ -26,10 +28,9 @@ void require(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void initialize(d::RootVector &points, slong degree, slong rotation) {
+void initialize(d::RootVector &points, slong degree, slong rotation, double radius = 1 + 0x1p-10) {
     // A visible displacement from the unit roots keeps every point moving
     // during this single sweep, including at the machine-tree crossover.
-    constexpr double radius = 1 + 0x1p-10;
     for (slong j = 0; j < degree; ++j) {
         const double angle = 2 * std::numbers::pi * static_cast<double>((j + rotation) % degree) /
                              static_cast<double>(degree);
@@ -128,6 +129,42 @@ void machine_boundary(slong degree) {
     std::cout << "binary64 degree " << degree << ": " << statistics.root_interactions
               << " charged interaction terms\n";
 }
+
+void program_boundary(slong degree, slong active_count, bool expect_tree) {
+    const auto program = certpolysolve::Program::from([degree](auto z) {
+        return pow(z, static_cast<uint64_t>(degree)) - 1;
+    });
+    require(program.ok(), "boundary fixture could not record the program");
+    d::RootVector initial(degree), output(degree);
+    // The coarser program tree's sum error enters the update multiplied by
+    // roughly the square of the Newton correction. Keep that correction
+    // close to 2^-22 so the update still agrees to 40 bits.
+    initialize(initial, degree, 0, 1 + 0x1p-22);
+    const auto target_at = [degree, active_count](slong k) { return k * degree / active_count; };
+    std::vector<uint8_t> active(static_cast<size_t>(degree));
+    for (slong k = 0; k < active_count; ++k)
+        active[target_at(k)] = 1;
+    d::ProgramMachineStage stage(program.get()->program, initial.data(), static_cast<size_t>(degree),
+                                 d::heuristics::program_machine_chunk, UINT64_MAX, active.data());
+    require(stage.valid(), "program boundary stage was refused");
+    cps_options options;
+    d::CandidateStatistics statistics{};
+    const auto progress = stage.advance(1, options, statistics);
+    require(progress.sweeps == 1 && !progress.cancelled && progress.active == static_cast<size_t>(active_count),
+            "program boundary sweep did not keep its moving points active");
+    stage.export_points(output.data());
+    for (const slong k : {slong{0}, active_count / 4, active_count / 2, active_count - 1})
+        check_update(initial.data(), output.data(), degree, target_at(k), false);
+    for (slong j = 0; j < degree; ++j) {
+        const bool moved = !acb_equal(output[j], initial[j]);
+        require(moved == (active[j] != 0), "program sweep did not move exactly the active points");
+    }
+    const auto direct_terms = static_cast<uint64_t>(active_count) * static_cast<uint64_t>(degree - 1);
+    require(expect_tree ? statistics.root_interactions < direct_terms : statistics.root_interactions == direct_terms,
+            "fixture did not exercise the intended program direct/tree path");
+    std::cout << "binary64 program degree " << degree << " with " << active_count
+              << " active points: " << statistics.root_interactions << " charged interaction terms\n";
+}
 } // namespace
 
 int main() {
@@ -137,6 +174,11 @@ int main() {
             multiprecision_boundary(d::heuristics::interaction_tree_degree + delta);
             machine_boundary(static_cast<slong>(d::heuristics::machine_interaction_tree_degree) + delta);
         }
+        const auto program_degree = static_cast<slong>(d::heuristics::machine_interaction_tree_degree);
+        const auto program_active = static_cast<slong>(d::heuristics::program_machine_tree_active);
+        program_boundary(program_degree - 1, program_active, false);
+        program_boundary(program_degree, program_active - 1, false);
+        program_boundary(program_degree, program_active, true);
         std::cout << "interaction crossover candidate updates match the direct mathematical reference\n";
         return 0;
     } catch (const std::exception &error) {

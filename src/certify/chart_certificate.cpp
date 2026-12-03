@@ -83,8 +83,9 @@ void goal_half_width(arb_t radius, const acb_t center, const cps_options &option
 
 // A model-remainder refusal says how much stronger the model must be: the
 // refused error exceeds its allowance by this many bits.
-void note_model_shortfall(ChartCertificateStatistics *statistics, const RealBall &error, const RealBall &allowance) {
-    if (!statistics) return;
+void note_model_shortfall(ChartCertificateStatistics *statistics, const RealBall &error, const RealBall &allowance,
+                          uint64_t *observed) {
+    if (!statistics && !observed) return;
     Magnitude above, below;
     arb_get_mag(above.value(), error.value());
     arb_get_mag_lower(below.value(), allowance.value());
@@ -92,6 +93,8 @@ void note_model_shortfall(ChartCertificateStatistics *statistics, const RealBall
     const double bits = mag_get_d_log2_approx(above.value()) - mag_get_d_log2_approx(below.value());
     if (!(bits >= 0) || !std::isfinite(bits)) return;
     const auto shortfall = static_cast<uint64_t>(std::ceil(bits)) + 1;
+    if (observed) *observed = shortfall;
+    if (!statistics) return;
     statistics->round_model_shortfall_bits = std::max(statistics->round_model_shortfall_bits, shortfall);
     const auto bucket = std::min<size_t>(static_cast<size_t>(std::bit_width(shortfall - 1)),
                                          statistics->round_shortfall_log2.size() - 1);
@@ -102,9 +105,12 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
                         slong precision, ChartFailure *failure, ChartCertificateStatistics *statistics,
                         double *correction_log2, ChartCertificateDiagnostic *diagnostic,
                         slong experimental_jet_order, bool defer_guard_jet, ChartCertificateWork *work,
-                        CertificateJet *shared_jet) {
+                        CertificateJet *shared_jet, bool *higher_orders_impossible, uint64_t *model_shortfall_bits) {
     if (experimental_jet_order < 0)
         throw std::invalid_argument("negative certificate jet order");
+    if (higher_orders_impossible) *higher_orders_impossible = false;
+    if (model_shortfall_bits) *model_shortfall_bits = 0;
+    bool higher_orders_assessed = false;
     if (correction_log2)
         *correction_log2 = std::numeric_limits<double>::infinity();
     auto fail = [&](ChartFailure why) {
@@ -132,9 +138,9 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
     const slong degree = acb_poly_degree(model.polynomial.value());
     if (degree < 1)
         return false;
-    // Small output boxes need only a cubic jet. Larger retirement guards use
-    // more terms to retain cancellation near the root. Both retain a rigorous
-    // derivative majorant for every remaining coefficient.
+    // Final boxes start with a cubic jet; larger counted clusters can request
+    // a longer one. Retirement guards also use more terms near the root.
+    // Every order retains a rigorous majorant for omitted coefficients.
     const slong order = std::min<slong>(degree, experimental_jet_order ? experimental_jet_order :
                                                options.absolute_tolerance.zero() ? certificate_jet_order
                                                                                  : guard_jet_order);
@@ -157,11 +163,15 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
         if (shared_jet && shared_jet->jet.size() >= static_cast<size_t>(length + 1)) {
             jet.assign(shared_jet->jet.begin(), shared_jet->jet.begin() + (length + 1));
             if (statistics) ++statistics->jets_reused;
-            return;
+            return true;
         }
         jet.clear();
         jet.resize(static_cast<size_t>(length + 1));
         for (slong j = degree; j >= 0; --j) {
+            // Long final jets introduce a quadratic pass. Keep cancellation
+            // latency to one linear row, and publish the cache only after
+            // every row completes. The original short-jet path is unchanged.
+            if (length > guard_jet_order && options.cancelled()) return false;
             for (size_t k = static_cast<size_t>(length); k > 0; --k) {
                 acb_mul(jet[k].value(), jet[k].value(), local.value(), precision);
                 acb_add(jet[k].value(), jet[k].value(), jet[k - 1].value(), precision);
@@ -173,6 +183,7 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
             shared_jet->jet = jet;
             shared_jet->extensible = false;
         }
+        return true;
     };
     // A singleton guard takes its jet by rungs (below): the same jet computed a column at a time. With h_k[j]
     // accumulator k after the coefficients of index j and above,
@@ -209,8 +220,8 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
     if (laddered) {
         charge_jet(1);
         extend_jet(1);
-    } else
-        evaluate_jet(deferred ? 1 : order);
+    } else if (!evaluate_jet(deferred ? 1 : order))
+        return fail(ChartFailure::Domain);
     if (correction_log2) {
         // Reuse the proof's Taylor jet: the correction in original coordinates
         // is radius * F(w)/F'(w). Only its magnitude level guides continuation;
@@ -246,7 +257,7 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
         acb_div_arb(delta.value(), delta.value(), model.radius.value(), precision);
         upper(magnitude.value(), delta.value());
         bool domain = arb_lt(magnitude.value(), one.value()) &&
-                      (!model.lower_index || !acb_contains_zero(root.box.value()));
+                      (!model.divisor_index() || !acb_contains_zero(root.box.value()));
         RealBall minimum, maximum, endpoint, distance;
         for (size_t k = 0; k < 4; ++k) {
             endpoint_ball(endpoint.value(), root.endpoints[k], precision);
@@ -287,7 +298,7 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
                 if (arb_ge(floor.value(), linear.value())) {
                     arb_mul_2exp_si(allowance.value(), linear.value(), -2);
                     if (!arb_is_zero(model_error.value()) && !arb_lt(model_error.value(), allowance.value())) {
-                        note_model_shortfall(statistics, model_error, allowance);
+                        note_model_shortfall(statistics, model_error, allowance, model_shortfall_bits);
                         return fail(ChartFailure::ModelRemainder);
                     }
                     if (!arb_is_zero(rounding.value()) && !arb_lt(rounding.value(), allowance.value()))
@@ -306,6 +317,8 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
             // order; `hopeless`, when asked for, whether that side fails even against the terms already exact
             // and the model's error, which no longer jet can change.
             RealBall linear;
+            // Whether a test ended at a cancellation poll, not at a verdict.
+            bool stopped = false;
             const auto rouche = [&](const slong used, bool *hopeless) -> bool {
                 // Taylor integral remainder bounds every omitted jet coefficient
                 // on the whole published rectangle, not just at its midpoint.
@@ -335,7 +348,8 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
                 arb_pow_ui(power.value(), maximum.value(), static_cast<ulong>(used + 1), precision);
                 arb_mul(tail.value(), tail.value(), power.value(), precision);
                 RealBall jet_tail;
-                if ((statistics && model.error_components) || diagnostic) jet_tail = tail;
+                if ((statistics && model.error_components) || diagnostic ||
+                    (higher_orders_impossible && !higher_orders_assessed)) jet_tail = tail;
                 arb_add(tail.value(), tail.value(), model_error.value(), precision);
                 std::vector<RealBall> weighted(static_cast<size_t>(used + 1));
                 arb_one(power.value());
@@ -345,7 +359,13 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
                     arb_mul(power.value(), power.value(), maximum.value(), precision);
                 }
                 const slong last = options.goal == CPS_ROOT_APPROXIMATION ? used : 1;
+                const bool assess_higher = higher_orders_impossible && !higher_orders_assessed;
+                bool lower_order_excludes = false;
                 for (slong m = 1; m <= last; ++m) {
+                    if (used > guard_jet_order && options.cancelled()) {
+                        stopped = true;
+                        return false;
+                    }
                     Float lower;
                     RealBall lhs, rhs = tail;
                     acb_get_abs_lbound_arf(lower.value(), jet[static_cast<size_t>(m)].value(), precision);
@@ -383,6 +403,12 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
                         root.certificate = "piecewise Rouche on published rectangle, count " + std::to_string(m);
                         return true;
                     }
+                    if (assess_higher && !lower_order_excludes) {
+                        // Reuse the lower term already formed for this failed
+                        // short test. See the shrink argument below.
+                        lower_order_excludes = arb_ge(lhs.value(), jet_tail.value());
+                        if (work) work->bounds += operation_weight(precision);
+                    }
                     if (m == 1 && statistics && model.error_components) {
                         ++statistics->error_samples;
                         RealBall allowance, without_band = jet_tail;
@@ -407,6 +433,30 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
                     }
                     if (m == 1) linear = lhs;
                 }
+                if (assess_higher) {
+                    // jet_tail bounds the sum of every omitted Taylor term
+                    // on this rectangle. Its nonnegative-coefficient majorant
+                    // satisfies T(R') <= (R'/R)^(used+1) T(R) for R' <= R.
+                    // If L_j*r^j >= T(R), j <= used and r <= R, then
+                    // T(R') <= L_j*(R')^j. No higher order can dominate that
+                    // lower term, on this rectangle or any smaller one.
+                    // The short tests above supply j=1,...,used. For the
+                    // constant fallback use this predicate's upper enclosure:
+                    // it remains on every higher-order RHS, even when its
+                    // lower bound is zero. The full Horner recurrence keeps
+                    // the short prefix bit-identical at the same precision.
+                    // This excludes success of that fixed-enclosure test,
+                    // not dominance after recomputing with better precision.
+                    // Assess only the first domain-valid
+                    // rectangle, where a longer retry will start. A later
+                    // obstruction cannot exclude a larger first rectangle.
+                    if (!lower_order_excludes) {
+                        lower_order_excludes = arb_ge(constant.value(), jet_tail.value());
+                        if (work) work->bounds += operation_weight(precision);
+                    }
+                    *higher_orders_impossible = lower_order_excludes;
+                    higher_orders_assessed = true;
+                }
                 return false;
             };
             bool tested = false;
@@ -414,9 +464,9 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
                 // The full jet is charged once a call, as the decisions that read the ledger were qualified.
                 if (!full_jet_charged && laddered) charge_jet(order);
                 full_jet_charged = true;
-                if (!laddered)
-                    evaluate_jet(order);
-                else {
+                if (!laddered) {
+                    if (!evaluate_jet(order)) return fail(ChartFailure::Domain);
+                } else {
                     // The guard's ladder: the final certificate's order first (its jet is then the head of this
                     // one), then twice the entries each time, up to the guard's order. A rung that proves the
                     // rectangle ends it; so does a rung whose failure no longer jet can cure, and the
@@ -434,10 +484,13 @@ bool certify_root_model(Root &root, const RootModel &model, const acb_t local_po
                 }
             }
             if (!tested && rouche(order, nullptr)) return true;
+            // A cancelled long-jet test proved nothing about the model: it is not a model, rounding or candidate
+            // failure (review of 29 November 2026, L3), as a cancelled jet evaluation is not either.
+            if (stopped) return fail(ChartFailure::Domain);
             RealBall allowance;
             arb_mul_2exp_si(allowance.value(), linear.value(), -2);
             if (!arb_is_zero(model_error.value()) && !arb_lt(model_error.value(), allowance.value())) {
-                note_model_shortfall(statistics, model_error, allowance);
+                note_model_shortfall(statistics, model_error, allowance, model_shortfall_bits);
                 return fail(ChartFailure::ModelRemainder);
             }
             if (!arb_is_zero(rounding.value()) && !arb_lt(rounding.value(), allowance.value()))

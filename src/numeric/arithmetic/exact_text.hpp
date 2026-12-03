@@ -14,8 +14,12 @@ void parse_dyadic(arf_t out, cps_dyadic_view end);
 // Decimal with `digits` significant digits, correctly rounded to nearest with ties to even (the exact value set in
 // MPFR and printed with "%.*RNg").
 std::string dyadic_format(const arf_t x, unsigned digits);
-// The exact value as "p/q" or "p" in lowest terms.
+// The exact value as "p/q" or "p" in lowest terms; std::out_of_range where the numerator or the denominator would
+// have more bits than an integer can hold (resources::representable_integer_bits).
 std::string dyadic_rational(const arf_t x);
+// Refuses (std::out_of_range) an exact sum or difference of a and b whose significand would have more bits than an
+// integer can hold, before it is formed: the C API's midpoint and width (cps_dyadic_midpoint, cps_dyadic_width).
+void exact_sum_fits(const arf_t a, const arf_t b);
 // The exact value as "m@e" (m odd), or "0".
 std::string dyadic_text(const arf_t x);
 // A coefficient part's exact value in the coefficient grammar, a text that parses back to the same value: "p/q" or "p"

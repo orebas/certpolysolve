@@ -175,7 +175,9 @@ TopArithmetic::Value TopArithmetic::multiply(const Value &a, const Value &b) {
         return v;
     }
     Value v;
-    if (a.degree > unbounded - b.degree) throw std::out_of_range("program degree overflows");
+    // The coefficient count, the degree plus one, must be a 64-bit count too: a degree of 2^64 - 1 would wrap it to 0
+    // (`full` below) and leave no coefficient known, read as an undetermined leading coefficient.
+    if (a.degree >= unbounded - b.degree) throw std::out_of_range("program degree overflows");
     v.degree = a.degree + b.degree;
     // Coefficient k from the top needs a's and b's first k + 1: known while both are, or past a complete
     // operand's end, where its coefficients are zero.

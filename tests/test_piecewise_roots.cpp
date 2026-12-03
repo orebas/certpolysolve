@@ -86,13 +86,36 @@ static void check() {
     require(d::certify_root_model(root, model, point.value(), options, 192),
             "linear Rouche certificate rejected exact root");
     ComplexPolynomial exact{{2}, {-3}, {1}};
+    {
+        auto query = options;
+        query.goal = CPS_ROOT_APPROXIMATION;
+        query.max_work_bits = 181;
+        query.work_units = 100000;
+        const auto polynomial = reference::input(exact);
+        auto config = d::maintained_piecewise_config();
+        const auto input = d::dense(*polynomial.get());
+        d::PiecewiseRootState candidate(input, config);
+        config.price_partial_refinement = false;
+        d::PiecewiseRootState ordinary(input, config);
+        const auto old = ordinary.advance(query), next = candidate.advance(query);
+        require(old.goal_met && next.goal_met && old.roots.size() == next.roots.size() &&
+                old.statistics_v2.work_units == next.statistics_v2.work_units &&
+                ordinary.statistics().work == candidate.statistics().work && candidate.statistics().work.scheduling == 0,
+                "unreachable strong precision charged an ordinary solve for price collection");
+        for (size_t j = 0; j < old.roots.size(); ++j)
+            require(acb_equal(old.roots[j].box.value(), next.roots[j].box.value()), "ineligible rung changed a root box");
+    }
     require(rectangle_count(exact, endpoint(root.endpoints[0]), endpoint(root.endpoints[1]),
                             endpoint(root.endpoints[2]), endpoint(root.endpoints[3])) == 1,
             "independent winding rejected published rectangle");
     arb_one(model.error.value());
     d::ChartFailure failure;
-    require(!d::certify_root_model(root, model, point.value(), options, 192, &failure) &&
-                failure == d::ChartFailure::ModelRemainder,
+    uint64_t shortfall = 0;
+    d::ChartCertificateStatistics shortfall_statistics;
+    require(!d::certify_root_model(root, model, point.value(), options, 192, &failure,
+                &shortfall_statistics, nullptr, nullptr, 0, false, nullptr, nullptr, nullptr, &shortfall) &&
+                failure == d::ChartFailure::ModelRemainder && shortfall > 16 &&
+                shortfall == shortfall_statistics.round_model_shortfall_bits,
             "model remainder was ignored or misclassified");
     arb_zero(model.error.value());
     cps_options guard_options = options;
@@ -102,7 +125,9 @@ static void check() {
                                 endpoint(root.endpoints[2]), endpoint(root.endpoints[3])) == 1,
             "larger retirement rectangle failed independent winding");
     acb_set_si(point.value(), 2);
-    require(!d::certify_root_model(root, model, point.value(), options, 192), "chart boundary was ignored");
+    require(!d::certify_root_model(root, model, point.value(), options, 192, &failure, nullptr, nullptr,
+                nullptr, 0, false, nullptr, nullptr, nullptr, &shortfall) &&
+                failure == d::ChartFailure::Domain && shortfall == 0, "out-of-domain point supplied a model shortfall");
 
     // Exact points cannot rescue a box wider than the pair separation. Check
     // both contracts independently on the exported dyadic rectangles.
@@ -197,11 +222,11 @@ static void check() {
                 [&](const d::RootModel &m) {
                     ++seen;
                     const bool needed = (acb_poly_degree(m.polynomial.value()) >= 96 && !truncated) ||
-                                        (m.lower_index > 0 && !omitted);
+                                        (m.divisor_index() > 0 && !omitted);
                     if (!needed && (seen % 211 || samples >= 6))
                         return true;
                     ++samples;
-                    omitted |= m.lower_index > 0;
+                    omitted |= m.divisor_index() > 0;
                     truncated |= acb_poly_degree(m.polynomial.value()) >= 96;
                     d::ComplexBall z, w, value, power;
                     acb_set_d_d(w.value(), 0.25, 0.125);
@@ -221,7 +246,7 @@ static void check() {
                     acb_poly_evaluate(value.value(), m.polynomial.value(), w.value(), 192);
                     arb_add_error(acb_realref(value.value()), m.error.value());
                     arb_add_error(acb_imagref(value.value()), m.error.value());
-                    acb_pow_ui(power.value(), z.value(), static_cast<ulong>(m.lower_index), 192);
+                    acb_pow_ui(power.value(), z.value(), static_cast<ulong>(m.divisor_index()), 192);
                     acb_mul(value.value(), value.value(), power.value(), 192);
                     acb_mul_2exp_si(value.value(), value.value(), m.scale);
                     const auto expected = evaluate(rational, q);
@@ -1138,15 +1163,11 @@ static void mixed_scale_cluster_regression() {
         }
     }
 }
-// Deflated discovery: the clustered Mahler polynomial prod_(k<5) (1 + a x^(2^k)), a = -(1 + 2^-20), of
-// degree 31, times 2^100: the coefficient of x^m is (-(2^20 + 1))^s 2^(20 (5 - s)), s the binary digit
-// sum of m. Each primitive 2^r-th root of unity gathers 5 - r roots at distances about 2^-(20 + k)
-// from it. The first round's binary64 proposals leave two members of such clusters without a seed,
-// the charts there cannot count their roots, and without the deflated seeding the solve climbed the
-// precision ladder discovering nothing more (29 of 31 roots, 32,885 bits after 60 s). The regime exit
-// is off: it would hand the stall to a global method.
-static void deflated_discovery_finds_cluster_members() {
-    constexpr int levels = 5, scale_bits = 20;
+// The clustered Mahler polynomial prod_(k<levels) (1 + a x^(2^k)), a = -(1 + 2^-scale_bits), of degree
+// 2^levels - 1, times 2^(levels scale_bits): the coefficient of x^m is (-(2^scale_bits + 1))^s
+// 2^(scale_bits (levels - s)), s the binary digit sum of m. Each primitive 2^r-th root of unity gathers
+// levels - r roots at distances about 2^-(scale_bits + k) from it.
+static ComplexPolynomial mahler_product(int levels, int scale_bits) {
     const Integer scale = Integer(1) << scale_bits, factor = -(scale + 1);
     ComplexPolynomial polynomial(size_t{1} << levels);
     for (size_t m = 0; m < polynomial.size(); ++m) {
@@ -1156,21 +1177,13 @@ static void deflated_discovery_finds_cluster_members() {
         for (int k = digits; k < levels; ++k) coefficient *= scale;
         polynomial[m] = Complex(Rational(coefficient));
     }
-    const auto input = reference::input(polynomial);
-    cps_options options;
-    options.goal = CPS_ROOT_APPROXIMATION;
-    options.bits = 53;
-    options.max_work_bits = 1024;
-    auto config = d::maintained_piecewise_config();
-    config.regime_exit = false;
-    d::PiecewiseRootStatistics statistics;
-    const auto answer = d::solve_piecewise_roots(certpolysolve::detail::dense(*input.get()), options, statistics, config);
-    require(answer.goal_met && d::disjoint(answer.roots),
-            "a cluster member was never discovered (deflated seeding)");
-    require(statistics.deflation_seeds > 0, "the clustered solve finished without deflated seeding");
-    // The roots in closed form: factor k vanishes at (1 + 2^-20)^(-2^-k) exp(2 pi i j 2^-k). Every one
-    // lies in exactly one published rectangle and every rectangle counts one root; the rectangles are
-    // disjoint, so they isolate all 31. (Exact winding at these coefficient sizes takes minutes.)
+    return polynomial;
+}
+// The roots of mahler_product in closed form: factor k vanishes at (1 + 2^-scale_bits)^(-2^-k) exp(2 pi i j 2^-k).
+// Every one lies in exactly one published rectangle and every rectangle counts one root; the rectangles are
+// disjoint, so they isolate all 2^levels - 1. (Exact winding at these coefficient sizes takes minutes.)
+static void require_mahler_isolated(const cps_result &answer, int levels, int scale_bits) {
+    require(answer.roots.size() == (size_t{1} << levels) - 1, "the Mahler product's roots are not one a rectangle");
     constexpr slong bits = 256;
     std::vector<size_t> hits(answer.roots.size(), 0);
     arb_t base, lo, hi;
@@ -1213,6 +1226,61 @@ static void deflated_discovery_finds_cluster_members() {
     acb_clear(root); acb_clear(turn);
     for (size_t r = 0; r < answer.roots.size(); ++r)
         require(answer.roots[r].count == 1 && hits[r] == 1, "a rectangle does not hold exactly one Mahler root");
+}
+// Deflated discovery, on the Mahler product of degree 31 (five levels, 2^-20). The first round's binary64
+// proposals leave two members of such clusters without a seed, the charts there cannot count their roots, and
+// without the deflated seeding the solve climbed the precision ladder discovering nothing more (29 of 31 roots,
+// 32,885 bits after 60 s). The regime exit is off: it would hand the stall to a global method.
+static void deflated_discovery_finds_cluster_members() {
+    constexpr int levels = 5, scale_bits = 20;
+    const auto input = reference::input(mahler_product(levels, scale_bits));
+    cps_options options;
+    options.goal = CPS_ROOT_APPROXIMATION;
+    options.bits = 53;
+    options.max_work_bits = 1024;
+    // With and without PiecewiseRootConfig::deflation_early_share: the smaller allowance of a search that runs while
+    // the rounds still own new roots must leave this one, which the clusters need, enough to seed their members.
+    for (const bool share : {false, true}) {
+        auto config = d::maintained_piecewise_config();
+        config.regime_exit = false;
+        config.deflation_early_share = share;
+        d::PiecewiseRootStatistics statistics;
+        const auto answer =
+            d::solve_piecewise_roots(certpolysolve::detail::dense(*input.get()), options, statistics, config);
+        require(answer.goal_met && d::disjoint(answer.roots),
+                "a cluster member was never discovered (deflated seeding)");
+        require(statistics.deflation_seeds > 0, "the clustered solve finished without deflated seeding");
+        require_mahler_isolated(answer, levels, scale_bits);
+    }
+}
+// Copies of held roots leave the pool (PiecewiseRootConfig::drop_held_copies), on the Mahler product of degree 255
+// (eight levels, 2^-20), whose clusters take three rounds. A root is proposed from every chart that holds it; one
+// candidate comes to own it, and the others are copies whose stored positions lie outside its guard. Kept, each
+// is polished again in every chart that holds it in every later round, at that round's precision, and retired each
+// time (1,857 retired points on 20 November 2026). Dropped at its first retirement, it is retired once (433), and the
+// rounds polish less; both solves isolate the same 255 roots.
+static void held_copies_leave_the_pool() {
+    constexpr int levels = 8, scale_bits = 20;
+    const auto input = reference::input(mahler_product(levels, scale_bits));
+    cps_options options;
+    options.goal = CPS_ROOT_APPROXIMATION;
+    options.bits = 53;
+    options.max_work_bits = 1024;
+    d::PiecewiseRootStatistics kept, dropped;
+    for (const bool drop : {false, true}) {
+        auto config = d::maintained_piecewise_config();
+        config.regime_exit = false;
+        config.drop_held_copies = drop;
+        auto &statistics = drop ? dropped : kept;
+        const auto answer = d::solve_piecewise_roots(certpolysolve::detail::dense(*input.get()), options, statistics, config);
+        require(answer.goal_met && d::disjoint(answer.roots), "the Mahler product of degree 255 was not solved");
+        require_mahler_isolated(answer, levels, scale_bits);
+    }
+    require(kept.held_copies_dropped == 0, "a candidate left the pool with drop_held_copies off");
+    require(dropped.held_copies_dropped > 0, "no copy of a held root left the pool");
+    require(kept.rounds >= 3 && dropped.retired_points < kept.retired_points,
+            "copies of held roots were retired again in later rounds");
+    require(dropped.work.polish < kept.work.polish, "dropping the copies did not spare their polishing");
 }
 // The certificate attempt's budget (machine_newton_cover's fallback_operations):
 // the attempt as a whole spends at most what the caller's route costs if it fails. Sixteen rational points on the
@@ -1403,6 +1471,42 @@ static void sparse_binomial_seeds() {
                 cover.size() == static_cast<size_t>(n),
             "the attempt did not certify the trinomial from its binomial start");
 }
+// Auto's piecewise leaves after a round that covers no new root (PiecewiseRootConfig::stall_exit, 2 December 2026).
+// The input is x^256 - (127x - 1)^2 (a Mignotte polynomial: two real roots about 127^-129 apart near 1/127, the
+// others near the unit circle), at the accuracy goal under a 2,048-bit cap, in a state of its own whose regime exit has
+// no budget (regime_exit_units 0), so only the stall can end it. Its rounds cover every root but the close pair by the
+// third and nothing more after: with the exit the state leaves at the third round's end, as at its regime exit; without
+// it (measured: 21 rounds and 17,579 work units to the cap) twice that work buys more rounds and no root.
+static void stall_exit_ends_a_stalled_attempt() {
+    constexpr size_t n = 256;
+    certpolysolve::Polynomial input;
+    input.set(0, certpolysolve::Number("-1"));
+    input.set(1, certpolysolve::Number("254"));
+    input.set(2, certpolysolve::Number("-16129"));
+    input.set(n, certpolysolve::Number("1"));
+    cps_options options;
+    options.goal = CPS_ROOT_ACCURACY;
+    options.bits = 53;
+    options.max_work_bits = 2048;
+    auto config = d::maintained_piecewise_config();
+    require(config.regime_exit && !config.stall_exit, "the maintained recipe changed: the fixture assumes its regime exit");
+    config.stall_exit = true;
+    d::PiecewiseRootStatistics stalled;
+    const auto left = d::solve_piecewise_roots(d::dense(*input.get()), options, stalled, config);
+    require(!left.goal_met && stalled.stall_exits == 1 && stalled.regime_exits == 1,
+            "the stalled attempt did not leave by its stall exit");
+    require(stalled.final_accurate_count == n - 2 && stalled.rounds == 3,
+            "the stalled attempt did not cover every root but the close pair by its third round");
+    config.stall_exit = false;
+    auto longer = options;
+    longer.work_units = 2 * left.progress.work_units_this_call;
+    d::PiecewiseRootStatistics ongoing;
+    const auto kept = d::solve_piecewise_roots(d::dense(*input.get()), longer, ongoing, config);
+    require(!kept.goal_met && ongoing.regime_exits == 0 && ongoing.stall_exits == 0 && ongoing.rounds > stalled.rounds &&
+                ongoing.final_accurate_count == n - 2,
+            "without the stall exit the rounds did not go on covering nothing");
+}
+
 int main() {
     certpolysolve::ThreadScope lifetime;
     try {
@@ -1413,9 +1517,11 @@ int main() {
         a_guard_takes_the_jet_it_needs();
         mixed_scale_cluster_regression();
         deflated_discovery_finds_cluster_members();
+        held_copies_leave_the_pool();
         certificate_attempt_budget();
         packet_quanta();
         sparse_binomial_seeds();
+        stall_exit_ends_a_stalled_attempt();
         std::cout << "piecewise original-input certificates and standalone solve passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

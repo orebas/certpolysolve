@@ -382,6 +382,29 @@ static detail::GaussianDecomposition traced(const ComplexPolynomial &p, const cp
     stages_entered.clear();
     return detail::exact_complex_factors(coefficients(p), options, &policy);
 }
+// The modular gcd's residues are held to the caller's exact storage limit. G = x^40 + (1 + i) x + 1 is squared, so that
+// the input, its derivative and their gcd G have few terms of few bits, and the residues are what needs the storage:
+// the real and imaginary parts of G's 40 low coefficients, each below the modulus. Two primes decide G (the second
+// leaves the first's reconstruction as it was), so 80 integers of their product's bits is the least that is enough.
+static void modular_gcd_residue_storage() {
+    ComplexPolynomial g(41);
+    g[0] = {1};
+    g[1] = {1, 1};
+    g[40] = {1};
+    const auto square = coefficients(multiply(g, g));
+    const auto primes = gcd_primes(2);
+    detail::Integer product;
+    require(fmpz_set_str(product.value(), Rational(primes[0] * primes[1]).str().c_str(), 10) == 0, "the primes' product");
+    const uint64_t least = 80 * static_cast<uint64_t>(fmpz_bits(product.value()));
+    cps_options options;
+    require(detail::exact_complex_factors(square, options).available(), "the gcd is refused without a limit");
+    options.exact_budget = least;
+    require(detail::exact_complex_factors(square, options).available(), "the residues fit their exact size and were refused");
+    options.exact_budget = least - 1;
+    const auto refused = detail::exact_complex_factors(square, options);
+    require(!refused.available() && !refused.cancelled && refused.status.find("budget") != std::string::npos,
+            "the residues outgrew the caller's storage limit and were not refused");
+}
 static void modular_proof_admission() {
     using Stages = std::vector<std::string>;
     const Stages expand{"gaussian_expand"}, split{"gaussian_expand", "gaussian_split_modular_gcd"},
@@ -539,6 +562,7 @@ int main() {
         zero_roots_before_modular_proof();
         algebra_and_bad_primes();
         modular_gcd();
+        modular_gcd_residue_storage();
         modular_proof_admission();
         exact_budget_bounds_the_work();
         large_modular_repeats();

@@ -1,5 +1,141 @@
 # Changelog
 
+## 0.7.0 (3 December 2026)
+
+The first section compares 0.7.0 with 0.6.0 side by side. Each number in the others was measured when its change
+was made, against the version just before it.
+
+### Against 0.6.0
+
+The two versions solved the same jobs of our benchmark corpus one after the other on the same core of one machine
+(an AMD Ryzen 9 5900XT: x86-64 with AVX2 and FMA), one thread a solve, each timed by the solve's own clock: the jobs
+that both versions finish in 1 to 240 seconds by our records of each (but for two sets of the forced piecewise
+method's, below), 21 inputs with repeated factors and three large inputs.
+
+- **No job is confirmed slower.** 19 jobs were more than 8% slower at their first solve; solved four times with each
+  version, all 19 are within noise. Every other job is within 8% (or 0.1 s).
+- **Memory:** no job's peak grew by more than 21 MB.
+- **0.6.0 does not finish one of them:** Auto on an input of degree 32,768 with repeated factors used the 8 GB we
+  allowed and was stopped after 70 s. 0.7.0 solves it in 18 s with 0.34 GB.
+- **Time,** 0.7.0's as a share of 0.6.0's, summed over the 1,145 jobs both finish: 0.78 (15,531 s to 12,088 s).
+  - Auto: 0.39 at the approximation goal (154 jobs, 2,104 s to 827 s) and 0.97 at the accuracy goal (81 jobs); 0.14
+    on the inputs with repeated factors (20 jobs, 598 s to 82 s); 0.99 at 10, 333 and 3,322 bits (27 jobs); 0.88 for
+    the real roots only (90 jobs); 0.90 on a set of hard inputs with real coefficients (70 jobs: close roots,
+    orthogonal polynomials, eliminants, sparse inputs up to degree 1,048,574).
+  - The piecewise method, forced: 0.26 (57 jobs, 710 s to 184 s).
+  - The classical method, forced: 0.93 at the approximation goal and 0.91 at the accuracy goal (241 and 220 jobs).
+  - The secular method, forced: 0.91 and 0.98 (106 and 68 jobs).
+  - Two inputs of degree 32 with deep clusters, under the accuracy goal by each method: 1.00 (8 jobs).
+- **Large inputs:** Auto on a dense input of degree 131,072 with random complex coefficients, 216 s and 3.7 GB to
+  47 s and 1.4 GB. The forced secular method on dense inputs of degree 6,145 and 12,289 with random coefficients,
+  where the change to the floating-point flags gave up 6 to 9% (under "Fixed"): 0.76 to 0.85 of 0.6.0's time with
+  complex coefficients (at 12,289, 268 s and 4.8 GB to 203 s and 0.8 GB) and 0.93 to 1.01 with real ones.
+- **Not timed side by side,** by our records of each version, made two weeks apart: the 6,224 jobs that both finish
+  in under a second (0.89 of the time); two sets of the forced piecewise method, with time limits of 30 s and 600 s
+  (205 jobs nearly all under a second, 0.98; 12 large inputs, 0.19); the three other jobs over 240 s (0.91 to
+  0.99); and the 46 that neither finishes in its time.
+
+### Fixed
+
+- **A certified region with no root in it** (0.6.0 has this). On a polynomial with real coefficients the fast
+  certificate pass proves one root of each conjugate pair and gives the other the mirror image of its box. Where a
+  mirror image failed and the pass proved those roots one by one, a cancellation or the time limit arriving in the
+  middle left the roots not yet reached with an empty box at 0, and the pass could accept that cover. A test that
+  plants a wrong pair shows it; no input is known that does it unaided. A cover now needs a proof at every root, and
+  a pass that is stopped there ends.
+- Other defects found by a review of the code, each fixed with a test that failed before:
+  - Under a counted goal (the approximation goal or a cluster radius), a solve that reached its precision cap while
+    isolating two very close roots stopped there. It now finishes with one counted region holding both, which meets
+    the goal. Where the cap allows, the roots still come one by one.
+  - The forced classical and secular methods could stop short of the accuracy goal, with no reason given, where a
+    root's box under an absolute tolerance still held the exact root at zero (x (2^60 x^2 - 2^61 x + 1) at a
+    tolerance of 2^-10).
+  - A program that is a product could report a limit instead of success when its answer met the goal.
+  - The cap that a precision stop names (`cps_result_sufficient_work_bits`) was too small on power composites and on
+    inputs with a root at zero. It is now larger, and correct.
+  - Crashes on extreme input are now refusals: the exact helpers (`cps_dyadic_rational`, `cps_dyadic_midpoint`,
+    `cps_dyadic_width`) and a coefficient written with a huge exponent (such as `1e1000000000000`) return
+    `CPS_OUT_OF_RANGE` where the exact value would not fit GMP's integers (more than 2^31 - 1 limbs); a program of
+    degree 2^63 or more is refused as such; in C++ a moved-from `Program` or `ProgramValue` is refused.
+  - Programs: a failed allocation while reading one is reported as out of memory, not as invalid input; a
+    cancellation is seen between the series runs of a program's zero order; a program whose roots lie beyond
+    binary64's range no longer sorts starting points that are not numbers (undefined behaviour): its roots are
+    started with an exponent of their own.
+- A build with `-ffast-math`, `-ffinite-math-only` or `/fp:fast` stops at compile time with a message. The binary64
+  stage no longer reads the floating-point exception flags, which compilers may move, add or drop; where an
+  underflow could decide, a floor on the values decides instead. The bits of an answer can differ from 0.6.0's.
+  Lost with it: the forced secular method on dense inputs of degree 6,145 and 12,289 with random coefficients is 6 to
+  9% slower, in code the change did not touch (its evaluation moved within its cache lines); against 0.6.0, later
+  changes make it up ("Against 0.6.0").
+
+### Changed for callers
+
+- **The iteration budget bounds each solve, not the whole call.** `cps_options_set_max_iterations` (C++
+  `iteration_budget`) allows at most that many sweeps in each solve of the classical or secular method that the
+  call makes: the method's own, the secular solve that the piecewise method hands an input to, each factor's of an
+  input split into factors, and the certificate pass's. 0.5.0 promised a budget for the whole call; a call may now
+  make more sweeps in all, and the work budget and the time limit bound the call. As before, subdivision, exact
+  isolation, the real-only route's attempts and the piecewise method's own work are not under it; the small-factor
+  finisher (below) is the piecewise method's own work, and a call with a budget now gets it. A new field,
+  `cps_statistics.solve_sweeps`, is the most sweeps one solve made, at most the budget (`cps_statistics.sweeps`
+  counts every sweep of the call). An input split into factors reports its factors' counters.
+- **The binary interface's number is 3** (`CPS_ABI_VERSION`, `cps_abi_version()`), where it was 2. `cps_statistics`
+  gained `solve_sweeps` at its end (above), and `cps_result_get_statistics` refuses a size smaller than the
+  library's layout, so a program built against an older header must be rebuilt to read the statistics: until it
+  is, C gets `CPS_INVALID_ARGUMENT` and C++ gets zeros. The exported functions are those of 0.6.0, and no other C
+  struct changed.
+- A literal with a sign after the decimal point (`".-2"`) is refused.
+- C++: a tolerance or a cluster radius with a nonzero imaginary part is refused (`Stop::error`); its imaginary part
+  was dropped.
+- C++: a `Dyadic` that is no number (a NaN, an infinity, text that is no number, or a midpoint or width too large to
+  write) compares unordered with everything, itself included, and is NaN as a double, where it was equal to
+  everything and 0; `Dyadic::ok()` is new. So `operator<=>` returns `std::partial_ordering`, and code that requires
+  `std::strong_ordering` no longer compiles. `to_string()`, `format()` and `std::format` print a valid end beyond the
+  range of decimals as its exact `m@e`, where the text was empty.
+- C++: `Number::is_real()` and `Coefficient::exact()` are true for a zero however it is written (`0.0`, `0/7`,
+  `0@5`).
+- Under a caller's exact storage limit only (`cps_options_set_resource_limits`): a gcd over the Gaussian rationals
+  whose intermediate values outgrow the limit is refused, so the solve goes on in ball arithmetic, says so
+  (`cps_result_preparation_limited`), and multiplicities may be unknown; and a root next to an end of a region can
+  stay undecided.
+- The highest working precision that an answer reports can be the small-factor finisher's 384 or 768 bits.
+
+### Faster
+
+- **The piecewise method**, Auto's route for most inputs of degree above a few thousand, and the forced method:
+  - its certificates ask the compensated binary64 evaluation first, also on a window of the input's terms where the
+    coefficients do not fit binary64 (scaled by 1/sqrt(k!), sqrt(binomial(n, k)), or a large power of two);
+  - on thin rings with long bands of large terms its models are centred in the band and about half the degree, and
+    it uses half as many charts; its first precision rung is 128 bits for a 53-bit goal, where it was 149;
+  - it no longer polishes again, round after round, candidates that copy roots it already holds;
+  - for clustered roots it builds models where its search found them and starts from polygons about them;
+  - under a counted goal its certificates grow in Taylor order, so a cluster of more than three roots can be proved
+    as one region;
+  - **the small-factor finisher:** where the method has proved all but a few roots, Auto solves for those alone,
+    after any round and before handing the input on, at every goal and precision, on real and complex polynomials;
+  - when it hands an input to the secular method and the solve then stops, the regions it had proved are kept in the
+    answer;
+  - under Auto it gives up after a round, from the second on, that found no root the round before had not, where it
+    went on until its work passed the predicted cost of a global solve (the secular method then solves the input, as
+    before). On x^n - (127 x - 1)^2, real-only queries took 14 s where they took 36 s at degree 8,193 and 67 s where
+    they took 141 s at 16,385, the accuracy goal alike; of the 123 inputs measured that piecewise finishes, it ends
+    none.
+- **Inputs with repeated roots.** Auto now makes the exact preparation (a root at zero, a power of x, the proof of
+  square-freeness or the exact split into square-free factors) once, before it chooses a route, and sends each
+  factor of degree 3 or more by the route it would take as an input of its own; a factor in a power of x (a
+  polynomial in x^k) is solved in x^k by itself. Before, a repeated root sent the whole input to the secular method.
+  On the gate's 26 inputs with repeated factors, Auto's 32 timed solves took 138 s where they took 678 s before this
+  change (b2005, degree 16,384: 269 s to 30 s).
+- The secular method's merge of overlapping regions compared every pair of regions whenever two met; it now compares
+  only those that can join, with the same result (on a planted input of degree 4,096 with a double root, the
+  secular method 20 s to 8 s).
+- An exact centring that the solver would throw away is no longer computed: a bound on a few of its coefficients
+  decides first (a planted input of degree 16,384 with one double root: 71 s and 5.0 GB to 33 s and 0.11 GB).
+- A part of a centre that is the size of the input's noise is set to zero (Auto and the secular method on a
+  Mandelbrot polynomial of degree 1,023 whose coefficients are perturbed by a relative 2^-768: 15 s to 3.8 s).
+- The forced classical method keeps its later centre to the scale of the group of roots it has not separated (its
+  69 solves of the gate that re-centre: 3,021 s to 2,647 s).
+
 ## 0.6.0 (19 November 2026)
 
 - Faster solves from about degree 64 up, with the same answers: on x86-64 CPUs with AVX2 and FMA the binary64

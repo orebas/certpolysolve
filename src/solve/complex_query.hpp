@@ -21,8 +21,9 @@ class ComplexQueryState {
     std::string handoff;
     AutoSelection selection;
     bool advanced_ = false;
+    bool preserve_piecewise_proofs_;
   public:
-    explicit ComplexQueryState(QueryInput &source);
+    explicit ComplexQueryState(QueryInput &source, bool preserve_piecewise_proofs = true);
     ~ComplexQueryState();
     ComplexQueryState(const ComplexQueryState &) = delete;
     ComplexQueryState &operator=(const ComplexQueryState &) = delete;

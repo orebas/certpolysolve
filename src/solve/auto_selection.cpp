@@ -168,7 +168,8 @@ std::optional<AutoSelection> select_auto_route(const cps_polynomial &input, cons
     return result;
 }
 
-AutoSelection select_auto_route(const DensePolynomial &input, const cps_options &options, bool prove_squarefree) {
+AutoSelection select_auto_route(const DensePolynomial &input, const cps_options &options, bool prove_squarefree,
+                                PiecewiseRingPolicy ring_policy) {
     AutoSelection result;
     // The timer's scope closes before the return, as in the other overload: a timer that ends at `return result;`
     // adds its time after the return value is formed, which reaches the caller only where the compiler builds that
@@ -206,7 +207,10 @@ AutoSelection select_auto_route(const DensePolynomial &input, const cps_options 
             // own goal the estimate would send queries to piecewise where the global
             // route is faster (the measurement: docs/code-history-20261021.md,
             // auto_selection.cpp 4). A goal below the default is judged at the default goal.
-            route_by_admission(result, admit_piecewise(input, judged_query(options), lifted_policy(prove_squarefree)),
+            auto policy = lifted_policy(prove_squarefree);
+            policy.ring_policy = ring_policy;
+            result.estimated = true;
+            route_by_admission(result, admit_piecewise(input, judged_query(options), policy),
                                [&](uint64_t zero_order) {
                                    std::vector<slong> exponents;
                                    for (size_t j = zero_order; j < input.coefficients.size(); ++j)

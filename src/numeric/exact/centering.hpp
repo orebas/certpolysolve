@@ -20,6 +20,41 @@ bool center_height_allows_gain(const fmpz_poly_t);
 // gives its binary exponent. No value when the evaluation cannot exclude p(center) = 0. A cost
 // predictor for the height rules that accept or refuse a centering; never a certificate.
 std::optional<slong> translated_height_lower_bound(const fmpz_poly_t p, const fmpq_t center);
+// The same prediction from other coefficients: lower bounds on the sizes of chosen coefficients of p(x + center),
+// each from its own sum, coefficient k = sum_{j >= k} p_j C(j, k) center^(j - k), in ball arithmetic at `precision`
+// bits (degree - k terms; the weights by their recurrence). The translate that center_integer or center_gaussian
+// builds is a constant multiple of p(x + center) with integer parts, so these bound its heights from below without
+// building it. A coefficient that was not asked for, or whose ball contains zero, has no bound (`none`); a centre
+// that removes most of a coefficient leaves none there, and the translate is then built and judged as before. Cost
+// predictors for the height rules, never certificates: a refusal they give is one the same rule would give after
+// the construction.
+struct TranslateLowerBounds {
+    static constexpr slong none = WORD_MIN;
+    // log2 |coefficient k of p(x + center)| >= log2[k], or none.
+    std::vector<slong> log2;
+    // log2 |leading coefficient of p| < lead_log2, and log2 |coefficient of p| < source_log2 for every coefficient.
+    slong lead_log2 = 0, source_log2 = 0;
+    // At most the built translate's coefficient k's bit length less its leading one's (for a Gaussian translate, its
+    // height profile's entries, height_profile), or none. The translate is K p(x + center) for a constant K, a bit
+    // length lies in (log2, log2 + 1], and a Gaussian integer's larger part is at least its modulus over sqrt 2: the
+    // difference exceeds log2[k] - lead_log2 - 1.5, so it is at least that less 1; one more bit is left unused.
+    slong relative(size_t k) const { return log2[k] == none ? none : log2[k] - lead_log2 - 2; }
+    // The largest relative(k): at most the built translate's monic height. None when no coefficient is bounded.
+    slong height_floor() const;
+    // At most height_at(the built translate's profile, t), up to that function's rounding: the largest
+    // relative(k) - t (n - k). -HUGE_VAL when no coefficient is bounded.
+    double height_floor_at(double t) const;
+};
+std::optional<TranslateLowerBounds> translate_lower_bounds(const fmpz_poly_t p, const fmpq_t center,
+                                                           const std::vector<slong> &which, slong precision);
+std::optional<TranslateLowerBounds> translate_lower_bounds(const GaussianPolynomial &p, const GaussianRational &center,
+                                                           const std::vector<slong> &which, slong precision);
+// Whether gaussian_center_improves_height(p, the translate) must be false for the translate these bounds describe:
+// that rule compares the largest squared modulus over the leading one, which no constant factor changes, so it
+// holds only if max_k |p_k|^2 >= 4^g |coefficient k of the translate|^2 for every k (g the bit length of the degree,
+// the rule's required gain). Decided from the bounds' binary exponents alone: the rule's own exact norms cost more
+// than every sum the bounds were made of.
+bool gaussian_translate_cannot_improve_height(const TranslateLowerBounds &);
 bool center_height_allows_gain(const GaussianPolynomial &);
 // Scale-invariant centering heuristics (EnginePolicy::scale_invariant_centering).
 // Plain monic height is not scale-invariant: when every root lies well inside
@@ -50,6 +85,12 @@ double root_scale(const HeightProfile &);
 // tends to 0 as t -> +inf, and as t -> -inf to a constant, or to +inf when
 // `after` vanishes at zero to a lower order.
 double worst_height_excess(const HeightProfile &after, const HeightProfile &before);
+// The coefficients at which a translate that gains nothing shows it (translate_lower_bounds's `which`): the largest
+// coefficient, the one that is largest at scale t (the first to reach max_k bits_k + t k), and, with
+// `constant_term`, the constant term. A translation too small to matter leaves the largest coefficient near its
+// size; one that carries the roots away from the origin shows in the constant term, which a caller that has
+// already bounded it (translated_height_lower_bound) leaves out. By the profile's bit lengths.
+std::vector<slong> dominant_coefficients(const HeightProfile &, double t, bool constant_term);
 // The roots a translation by c carries out of binary64's reach with nothing for a cluster restart to hold.
 // A root x with |x| < |c| 2^-reach needs `reach_bits` more bits than its own in the translated coordinates:
 // the secular iteration's binary64 stage cannot tell it from its neighbours there, where at the origin it
@@ -77,6 +118,11 @@ slong unseparated_origin_roots(const HeightProfile &, double center_log2, double
 // non-finite centre is left as it is.
 // History: docs/code-history-20261021.md, centering.hpp 3.
 void round_center(acb_t center, slong bits);
+// Each nonzero part's midpoint to an absolute grid of 2^(floor(spread_log2) - margin_bits): the classical recipe's later
+// centring keeps its centre no finer than the unresolved group's spread about it (heuristics::recenter_spread_bits).
+// A spread that is not finite (the group's approximations coincide, or one is not finite) leaves the centre as it is.
+// At least 2 significant bits are kept in a nonzero part.
+void round_center_to_spread(acb_t center, double spread_log2, slong margin_bits);
 // Exact change of variable: output is a nonzero constant multiple of p(x+c).
 // Preflight limits bound coefficient growth before materializing denominator powers.
 bool center_integer(fmpz_poly_t out, const fmpz_poly_t p, const fmpq_t center, uint64_t budget,

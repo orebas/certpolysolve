@@ -1626,8 +1626,19 @@ bool machine_newton_cover(std::vector<Root> &out, PolynomialSource &source, acb_
                 counts->machine_cover_reflected_certificates -= list.size();
             waiting.clear();
             const slong now = std::exchange(attempt_progress.precision, tier_precision);
-            tier_pass(list);
+            const bool whole = tier_pass(list);
             attempt_progress.precision = now;
+            // A poll that ended the pass leaves the points after it unasked, without a region of their own: each goes
+            // on as a point the tier refused, so that no point keeps the empty region its reflection left (a
+            // cancellation here once certified a cover with a region at 0 + 0i; code review of 22 November 2026, S1).
+            if (!whole) {
+                std::vector<uint8_t> passed(static_cast<size_t>(n), 0);
+                for (const slong i : waiting)
+                    passed[static_cast<size_t>(i)] = 1;
+                for (const slong i : list)
+                    if (!certified[static_cast<size_t>(i)] && !passed[static_cast<size_t>(i)])
+                        waiting.push_back(i);
+            }
             std::sort(waiting.begin(), waiting.end());
             return std::exchange(waiting, {});
         };
@@ -1722,25 +1733,38 @@ bool machine_newton_cover(std::vector<Root> &out, PolynomialSource &source, acb_
         // so that its certificate is the one it has without pairs (a point between it and the refused one may have
         // raised the precision: the first build asked at the raised one, and 17 regions of a 333-bit solve differed
         // from main's in their last digits), and the pass then goes on at the precision it had.
+        // ask_held_back is false where it stopped before asking them all: at a cancellation, or where a precision's
+        // evaluations could not be prepared (exhausted). A failed prepare leaves the evaluations of the precision before
+        // and never allows an evaluation at the one asked, so no point is asked then; the precision stays the one the
+        // evaluations hold. The caller ends the step: it refuses when exhausted and returns false when cancelled, as the
+        // pass does at its own poll. Until 29 November 2026 a failed prepare only set `exhausted`, and the points left
+        // were asked with the previous precision's evaluations (code review of 22 November 2026, S8.1).
         std::vector<std::pair<slong, slong>> held_back; // the point, and the pass's precision at its turn
         const auto ask_held_back = [&] {
             const slong now = attempt_progress.precision;
             const auto at = [&](slong precision) {
                 if (attempt_progress.precision == precision)
-                    return;
-                attempt_progress.precision = precision;
-                if (!evaluations.prepare(precision))
+                    return true;
+                if (!evaluations.prepare(precision)) {
                     exhausted = true;
+                    return false;
+                }
+                attempt_progress.precision = precision;
+                return true;
             };
+            bool asked = true;
             for (const auto &[d, turn] : held_back) {
-                at(turn);
+                if (options.cancelled() || !at(turn)) {
+                    asked = false;
+                    break;
+                }
                 if (!attempt(d)) {
                     refused_at[static_cast<size_t>(d)] = attempt_progress.precision;
                     refused.push_back(d);
                 }
             }
             held_back.clear();
-            at(now);
+            return at(now) && asked;
         };
         for (const slong i : order) {
             if (options.cancelled())
@@ -1753,9 +1777,11 @@ bool machine_newton_cover(std::vector<Root> &out, PolynomialSource &source, acb_
             if (attempt(i))
                 continue;
             const slong turn_precision = attempt_progress.precision;
-            ask_held_back();
+            const bool asked = ask_held_back();
             if (exhausted)
                 return refuse();
+            if (!asked)
+                return false; // cancelled
             refused_at[static_cast<size_t>(i)] = turn_precision;
             refused.push_back(i);
         }
@@ -1768,9 +1794,11 @@ bool machine_newton_cover(std::vector<Root> &out, PolynomialSource &source, acb_
             if (reflect_all(list))
                 held_back.clear();
             else {
-                ask_held_back();
+                const bool asked = ask_held_back();
                 if (exhausted)
                     return refuse();
+                if (!asked)
+                    return false; // cancelled
                 std::sort(refused.begin(), refused.end());
             }
         }
@@ -1785,7 +1813,10 @@ bool machine_newton_cover(std::vector<Root> &out, PolynomialSource &source, acb_
         // replaced by the points' own certificates before the rounds, which hold every other point where it is. A
         // point the tier then refuses gets the turn in this pass that it would have had.
         if (!refused.empty() && !reflected_points.empty()) {
-            for (const slong i : unreflect()) {
+            const std::vector<slong> back = unreflect();
+            if (options.cancelled())
+                return false;
+            for (const slong i : back) {
                 if (attempt(i))
                     continue;
                 if (exhausted)
@@ -1837,12 +1868,17 @@ bool machine_newton_cover(std::vector<Root> &out, PolynomialSource &source, acb_
             // judged again.
             if (counts)
                 ++counts->machine_cover_reflection_refusals;
+            const std::vector<slong> back = unreflect();
+            if (options.cancelled())
+                return false;
             bool all = true;
-            for (const slong i : unreflect())
+            for (const slong i : back)
                 all = attempt(i) && all;
             cover = all && disjoint(checked);
         }
-        if (!cover)
+        // A complete cover holds a region proved at every point: a point without one (an empty Root) is never part
+        // of an answer, whatever led to it.
+        if (!cover || std::find(certified.begin(), certified.end(), uint8_t(0)) != certified.end())
             return refuse();
         disjoint_known = true;
     }

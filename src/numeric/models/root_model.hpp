@@ -9,10 +9,13 @@
 
 namespace certpolysolve::detail {
 struct ModelErrorStatistics;
-// p(z)/(z^lower_index * 2^scale) = polynomial(w) + error(w),
+// p(z)/(z^d * 2^scale) = polynomial(w) + error(w), d = divisor_index(),
 // z = center + radius*w, |w| <= 1. The error bound is uniform on that disk.
 // Centers enclose exact roots-of-unity chart centers; all subsequent coordinate
 // conversions retain their uncertainty. An omitted monomial requires z != 0.
+// The band is the terms lower_index..upper_index of p; the divisor's index is lower_index + divisor_shift, the
+// band's lowest unless the builder chose another (piecewise_models.cpp: then the band's terms below it are negative
+// powers of z, expanded in w like the others, and the chart does not hold the origin).
 class CoefficientEnvelope;
 struct RootModel {
     ComplexBall center;
@@ -31,9 +34,15 @@ struct RootModel {
     std::shared_ptr<const CoefficientEnvelope> error_envelope;
     ComplexPolynomial polynomial;
     slong lower_index = 0, upper_index = 0, scale = 0;
+    slong divisor_shift = 0;
+    slong divisor_index() const { return lower_index + divisor_shift; }
     // Optional normalized proposal disk covering the annulus's cells. Zero
     // means unavailable. It never shrinks this model's certificate domain.
     RealBall proposal_radius;
+    // A model made from the whole input at one point (input_jet_model): its error is the Taylor remainder alone,
+    // far smaller near the centre than on the whole disc, and polishing weighs a value against the error where the
+    // point is (root_model_error) and not against the disc's. False for a ring's models, whose polish is unchanged.
+    bool input_jet = false;
 };
 // A uniform bound on the entire original-coordinate rectangle. No value is
 // returned when a required negative power could meet the origin.

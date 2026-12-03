@@ -49,9 +49,25 @@ int main(void) {
     CHECK(cps_polynomial_set_coefficient(p, 2, "1", "0") == CPS_OK);
     CHECK(cps_polynomial_set_coefficient(p, 2, "1/0", "0") == CPS_INVALID_ARGUMENT);
     CHECK(cps_polynomial_set_coefficient_d(p, 2, NAN, 0) == CPS_INVALID_ARGUMENT);
-    const char *invalid[] = {"", ".", "++1", "1e", "1e 2", "1/2.0", "0x3", "2**4", "Inf", "nan", "1@2@3"};
+    /* A decimal's sign stands before its mantissa only: ".-2" was read as -2/100 and ".+5" as 5/100 until the code
+       review of 22 November 2026 (A6), the fraction's digits read as a signed integer. */
+    const char *invalid[] = {"", ".", "++1", "1e", "1e 2", "1/2.0", "0x3", "2**4", "Inf", "nan", "1@2@3",
+                             ".-2", ".+5", "-.-2", "1.-2", ".-2e1"};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
         CHECK(cps_polynomial_set_coefficient(p, 2, invalid[i], "0") == CPS_INVALID_ARGUMENT);
+    {
+        const char *decimal[][2] = {{".5", "1/2"}, {"-.5", "-1/2"}, {"+.5", "1/2"}, {"1.", "1"}, {"1.e3", "1000"},
+                                    {"-1.5E-2", "-3/200"}};
+        cps_polynomial *d = NULL;
+        CHECK(cps_polynomial_create(&d) == CPS_OK);
+        for (size_t i = 0; i < sizeof(decimal) / sizeof(decimal[0]); ++i) {
+            char text[32];
+            CHECK(cps_polynomial_set_coefficient(d, 0, decimal[i][0], "0") == CPS_OK);
+            CHECK(cps_polynomial_get_coefficient(d, 0, CPS_PART_REAL, text, sizeof text, NULL) == CPS_OK &&
+                  strcmp(text, decimal[i][1]) == 0);
+        }
+        cps_polynomial_destroy(d);
+    }
     CHECK(cps_polynomial_set_ball_coefficient(p, 0, "0", "0", "-1", "0") == CPS_INVALID_ARGUMENT);
     CHECK(cps_polynomial_set_coefficient(p, UINT64_MAX, "0", "0") == CPS_OUT_OF_RANGE);
     cps_result *r = NULL;

@@ -112,6 +112,13 @@ struct SeparationBound {
     uint64_t separation_bits = 0, size_bits = 0;
 };
 std::optional<SeparationBound> separation_bound(const fmpz_poly_t p);
+// The same bound for the square-free part a precision stop names: x when the input has a root at zero (zero_order
+// above 0, set apart before the factors), times each distinct factor as a polynomial in x, a power composite's
+// reduced polynomial f(y) taken as f(x^k), k its power (the bound of f(y) bounds neither the degree nor the roots of
+// f(x^k)). Nothing when a factor does not have integer coefficients, or when the product could take more than
+// `storage_bits` bits of exact storage (the solve's exact storage limit).
+std::optional<SeparationBound> square_free_separation_bound(const std::vector<std::unique_ptr<FactorState>> &factors,
+                                                            uint64_t zero_order, uint64_t storage_bits);
 // Moves the factor's centre to its residual root centroid -q_{n-1}/(n q_n), rounded like the first centre, while
 // that at least halves the geometric mean of the root distances, about a bit a root (the rationale is with the
 // definition).

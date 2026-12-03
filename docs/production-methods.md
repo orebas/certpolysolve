@@ -59,7 +59,11 @@ query only, never names, hashes or family labels:
   secular recipe, or to the maintained piecewise recipe when piecewise's own work estimate (its admission, with
   its development caps lifted) is below the global candidate stage's minimum sweep budget. A goal below the
   library's default is judged at the default. A precision cap below piecewise's first working precision keeps
-  the secular recipe.
+  the secular recipe. An input with a repeated root is first split exactly into its square-free factors, and each
+  factor of degree 3 or more is routed by this rule as an input of its own, its regions counted with the factor's
+  multiplicity; a smaller factor takes the closed forms. Where no factor takes piecewise, or a factor is a
+  polynomial in a power of `x`, the secular recipe takes the whole input. If piecewise leaves a factor for the
+  secular recipe, that recipe solves the whole input.
 - Exact coefficient queries with a cluster-radius goal take the maintained secular recipe.
   Piecewise admission currently refuses that goal.
 - When it picks piecewise and the estimate is at least the golden ratio times the cost bound of the global
@@ -86,8 +90,19 @@ query only, never names, hashes or family labels:
 - A forced piecewise solve leaves for secular as the selector's piecewise route does where the selector would
   choose piecewise (at the selector's estimate), and elsewhere once its counted work passes a global solve's
   minimum budget, `initial_sweep_allowance` global sweeps priced in binary64 operations
-  (`PiecewiseRootConfig::caller_method`). Its certificates do not transfer: secular solves the original input within what is
-  left of the call's work budget.
+  (`PiecewiseRootConfig::caller_method`). Secular solves the original input within the remaining work budget.
+  When a solve for all complex roots stops, secular can use regions that piecewise already certified to improve the returned answer.
+- On a 53-bit all-complex approximation, Auto can finish a first piecewise round with only a few
+  roots missing. Their number is the degree less the sum of the counts already certified. For an eligible
+  direct coefficient input, Auto can then solve for just those missing roots. It evaluates the original
+  polynomial at trial points and accounts for the uncertainty in every previously certified region.
+  The attempt takes at most one-sixteenth of the work units already spent and fits within the remaining
+  budget, whether that budget was automatic or explicitly set. Its diagnostic reports how many missing
+  roots it certified, how many times it evaluated the original polynomial, and how often it visited held
+  regions to form sums or products.
+  A narrow region with a proved count can meet the request. Any remaining allowance at the same precision
+  can split that group into individual roots. If the attempt leaves the cover incomplete, ordinary
+  piecewise work continues within the remaining budget.
 - A real-only query on exact real coefficients goes to the real-only route (`src/real_only_route.cpp`): first,
   under a work budget of at least 64 units a root, the sparse recursion where its predicted cost is below that
   of the route the selector would take for the complex query (B6,
@@ -168,21 +183,26 @@ FLINT's allocator can recover from every system allocation failure.
 
 ## Code and build boundaries
 
-- Shared committed preparation descriptions: `src/prepared_structure.hpp`.
+- Shared committed preparation descriptions: `src/numeric/exact/prepared_structure.hpp`.
   These on-demand owned snapshots distinguish applied power substitutions,
-  factor multiplicities and proof status. They inspect existing owners; public
-  dispatch does not yet transfer a single shared preparation between methods.
-- Compressed-coefficient modular square-freeness proof: `src/modular_squarefree.cpp`.
+  factor multiplicities and proof status. They inspect existing owners. For Auto
+  on an exact coefficient list, public dispatch makes the exact preparation once,
+  before it chooses a route, and hands it to the method that takes the input
+  (`PreparedInput`); a caller's method, a staged or lifted query and the
+  real-only route prepare for themselves.
+- Compressed-coefficient modular square-freeness proof: `src/numeric/exact/modular_squarefree.cpp`.
   Complex exact preparation shares this cheap first proof and retains the
-  extension-field and exact-decomposition fallbacks in `src/exact_complex.cpp`.
-- The C entry points, their argument checks, the usage errors and the regions' order: `src/c_api.cpp`.
+  extension-field and exact-decomposition fallbacks in `src/numeric/exact/exact_complex.cpp`.
+- The C entry points, their argument checks, the usage errors and the regions' order: `src/api/c_api.cpp`.
 - Public dispatch (the method table, the selector's route, the piecewise-to-secular hand-off) and the
-  exception boundary of a solve: `src/session.cpp`; the selector: `src/auto_selection.cpp`; the real-only route:
-  `src/real_only_route.cpp`.
-- Classical/secular work, and the program route (`SolveState::program_advance`): `src/solver.cpp`.
-- Program input: `src/program*.{hpp,cpp}`.
-- Piecewise factor ownership and original-input assembly: `src/prepared_piecewise.cpp`.
-- Mathematical kernels and checked FLINT adapters remain in `src/`.
+  exception boundary of a solve: `src/solve/session.cpp` and `src/solve/complex_query.cpp`; the selector:
+  `src/solve/auto_selection.cpp`; the real-only route: `src/solve/real_only_route.cpp`.
+- Classical/secular work: `src/solve/solver.cpp` and `src/solve/solver_advance.cpp`; the program route:
+  `src/solve/solver_program.cpp`.
+- Program input: `src/input/program/`.
+- Piecewise factor ownership and original-input assembly: `src/solve/prepared_piecewise.cpp`.
+- Mathematical kernels and checked FLINT adapters: `src/numeric/`, `src/certify/` and `src/core/`
+  ([the solver's map](../src/README.md)).
 - Dense/structured companion, old portfolio and JIT implementations are research code, not part of
   this repository.
 

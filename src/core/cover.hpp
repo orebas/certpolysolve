@@ -58,6 +58,12 @@ struct Root {
     // ball so later disjointness and accuracy checks also cover the exported box.
     void publish(slong precision);
 };
+// The published imaginary endpoints can exclude zero even when their enclosing ball is wider.
+inline void mark_nonreal_from_endpoints(Root &root) {
+    if (root.realness == CPS_REAL_UNKNOWN &&
+        (arf_sgn(root.endpoints[2].value()) > 0 || arf_sgn(root.endpoints[3].value()) < 0))
+        root.realness = CPS_NONREAL;
+}
 // Exact rectangle geometry shared by ownership, guards and cover checks.
 inline std::array<RealBall, 4> exact_endpoints(const Root &root) {
     std::array<RealBall, 4> bounds;

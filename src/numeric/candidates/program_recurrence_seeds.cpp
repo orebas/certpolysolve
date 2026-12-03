@@ -2,11 +2,12 @@
 // F(x, q) over an earlier node q (recurrence_seeds, declared in program_recurrence_seeds.hpp): proposals for every root
 // from the roots of the smaller programs below, solved roughly first.
 //
-// recurrence_seeds (seeds_at) declines below a degree threshold, past 64 levels, or where no rule applies; the caller
-// then seeds as before. A composition is tried first (squaring_recurrence with no x outside q, then above_cut for f and
-// cone for g): composition_seeds solves f and g roughly (rough_roots), starts each g(x) = s, for s a root of f, by a
-// Newton step from g's roots (g and g' there from one ProgramMachine), polishes it with the binary64 stage (polish),
-// and takes the deg f times deg g roots as the seeds: the output's exact preimages, up to the rough solves' accuracy.
+// recurrence_seeds (seeds_at) declines below a degree threshold, past 64 levels, where no rule applies, or where a seed
+// is not a finite double (place); the caller then seeds as before. A composition is tried first (squaring_recurrence
+// with no x outside q, then above_cut for f and cone for g): composition_seeds solves f and g roughly (rough_roots),
+// starts each g(x) = s, for s a root of f, by a Newton step from g's roots (g and g' there from one ProgramMachine),
+// polishes it with the binary64 stage (polish), and takes the deg f times deg g roots as the seeds: the output's exact
+// preimages, up to the rough solves' accuracy.
 // Otherwise a squaring recurrence (squaring_recurrence): q's roots r from a rough solve of q's cone, q'(r) from the
 // binary64 evaluator, and for each r the coefficients of F(r, y) in y (recurrence_coefficients: the nodes below q at
 // x = r in binary64, the nodes above it polynomials in y truncated to F's degree d), whose roots y (small_roots:
@@ -30,6 +31,7 @@
 // Design notes: docs/slp-structural-seeding-note-20261018.md (section 3, the seeds; section 9, as built).
 #include "numeric/candidates/program_recurrence_seeds.hpp"
 #include "numeric/candidates/aberth_step.hpp"
+#include "numeric/arithmetic/block_double.hpp"
 #include "core/heuristics.hpp"
 #include "numeric/arithmetic/machine_arithmetic.hpp"
 #include "numeric/evaluate/program_machine.hpp"
@@ -40,12 +42,15 @@
 #include "numeric/exact/program_structure.hpp"
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <vector>
 
 namespace certpolysolve::detail {
 
 namespace {
 using C = machine::Complex<double>;
+// The same proposals with an exponent of their own (BlockDouble), for a program whose values leave binary64's range.
+using Wide = machine::Complex<machine::BlockDouble>;
 
 double norm(C a) { return a.re * a.re + a.im * a.im; }
 bool finite(C a) { return std::isfinite(a.re) && std::isfinite(a.im); }
@@ -151,16 +156,31 @@ void spread_duplicates(std::vector<C> &seeds) {
     }
 }
 
+// The seeds, spread (spread_duplicates), written to `out` when every one is a finite double before the spread (its sort
+// needs ordered values) and after it (its radius grows with |z|). False, `out` untouched, otherwise: a seed beyond
+// binary64's range (a root bound above it puts the leftover seeds at infinity, and 0 x inf is NaN on the axes) is no
+// proposal, and the caller seeds by the circle counts.
+bool place(acb_ptr out, std::vector<C> &seeds) {
+    const auto all_finite = [&] { return std::all_of(seeds.begin(), seeds.end(), [](C z) { return finite(z); }); };
+    if (!all_finite())
+        return false;
+    spread_duplicates(seeds);
+    if (!all_finite())
+        return false;
+    for (size_t i = 0; i < seeds.size(); ++i)
+        acb_set_d_d(out + static_cast<slong>(i), seeds[i].re, seeds[i].im);
+    return true;
+}
+
 // The exact dyadic a double is.
 Number exact(double x) {
     Float a;
     arf_set_d(a.value(), x);
     Rational q;
     arf_get_fmpq(q.value(), a.value());
-    char *text = fmpq_get_str(nullptr, 10, q.value());
-    Number n{std::string_view(text)};
-    flint_free(text);
-    return n;
+    // FLINT's text, owned while it is parsed (a std::bad_alloc from the parse frees it).
+    const std::unique_ptr<char, decltype(&flint_free)> text(fmpq_get_str(nullptr, 10, q.value()), &flint_free);
+    return Number{std::string_view(text.get())};
 }
 
 // The output's cone above q, as F(x, q): which nodes read q, directly or not.
@@ -183,8 +203,9 @@ std::vector<uint8_t> above_base(const Program &program, uint64_t base) {
     return above;
 }
 
-// F(r, .)'s coefficients: the nodes below q at x = r in binary64, q itself the variable y, the nodes above q
-// polynomials in y of degree at most d. Empty when a value is not finite.
+// F(r, .)'s coefficients: the nodes below q at x = r, q itself the variable y, the nodes above q polynomials in y of
+// degree at most d; in binary64 (C) or with an exponent of their own (Wide). Empty when a value is not finite.
+template <class C>
 std::vector<C> recurrence_coefficients(const Program &program, const std::vector<C> &constants,
                                        const std::vector<uint8_t> &above, uint64_t base, size_t d, C r) {
     const uint64_t output = *program.output;
@@ -267,8 +288,34 @@ std::vector<C> recurrence_coefficients(const Program &program, const std::vector
     }
     auto out = poly[output];
     for (const auto &t : out)
-        if (!finite(t))
+        if (!machine::finite(t))
             return {};
+    return out;
+}
+
+// Wide coefficients scaled by one power of two, so that the largest is near 1, in binary64: the same roots. A
+// coefficient far below the largest underflows to zero, which is below the proposals' binary64 accuracy anyway.
+// Empty when there is no nonzero coefficient.
+std::vector<C> common_scale(const std::vector<Wide> &wide) {
+    int64_t top = INT64_MIN;
+    for (const auto &t : wide)
+        for (const auto &x : {t.re, t.im})
+            if (x.m != 0)
+                top = std::max(top, x.e);
+    if (top == INT64_MIN)
+        return {};
+    // BlockDouble's value is m 2^(256 e) with |m| in [2^-128, 2^128): scaling by 2^(-256 top) leaves every
+    // part at most 2^128, with exponents a multiple of 256 below; ldexp rounds the far ones to zero.
+    const auto part = [&](const machine::BlockDouble &x) {
+        if (x.m == 0)
+            return 0.0;
+        const int64_t shift = 256 * (x.e - top);
+        return shift < -2200 ? 0.0 : std::ldexp(x.m, static_cast<int>(shift));
+    };
+    std::vector<C> out;
+    out.reserve(wide.size());
+    for (const auto &t : wide)
+        out.push_back({part(t.re), part(t.im)});
     return out;
 }
 
@@ -385,11 +432,8 @@ bool composition_seeds(acb_ptr out, const Program &program, uint64_t degree, uin
             return false;
         seeds.insert(seeds.end(), roots.begin(), roots.end());
     }
-    if (seeds.size() != degree)
+    if (seeds.size() != degree || !place(out, seeds))
         return false;
-    spread_duplicates(seeds);
-    for (uint64_t i = 0; i < degree; ++i)
-        acb_set_d_d(out + static_cast<slong>(i), seeds[i].re, seeds[i].im);
     ++report.levels;
     ++report.compositions;
     if (depth == 0) {
@@ -431,11 +475,17 @@ bool seeds_at(acb_ptr out, const Program &program, uint64_t degree, const mag_t 
     if (!q_machine.valid())
         return false;
     std::vector<C> constants(program.constants.size());
+    // The constants with an exponent of their own, for an F(r, .) whose binary64 values leave the range (a constant
+    // 2^1030: 29 November 2026). Unset when a constant has no such form.
+    std::vector<Wide> wide_constants(program.constants.size());
+    bool wide_ready = true;
     ComplexBall ball;
     for (size_t i = 0; i < constants.size(); ++i) {
         program.constants[i].enclose(ball.value(), 64);
         constants[i] = {arf_get_d(arb_midref(acb_realref(ball.value())), ARF_RND_NEAR),
                         arf_get_d(arb_midref(acb_imagref(ball.value())), ARF_RND_NEAR)};
+        wide_ready = wide_ready && machine::from_arf(wide_constants[i].re, arb_midref(acb_realref(ball.value()))) &&
+                     machine::from_arf(wide_constants[i].im, arb_midref(acb_imagref(ball.value())));
     }
     const auto above = above_base(program, recurrence->base);
     std::vector<C> seeds;
@@ -446,7 +496,14 @@ bool seeds_at(acb_ptr out, const Program &program, uint64_t degree, const mag_t 
         statistics.evaluation_terms += q.nodes.size();
         if (!e.finite || norm(e.derivative) == 0)
             continue;
-        const auto f = recurrence_coefficients(program, constants, above, recurrence->base, d, r);
+        auto f = recurrence_coefficients(program, constants, above, recurrence->base, d, r);
+        // Values beyond binary64's range: the same coefficients with an exponent of their own, then scaled by one
+        // power of two (the same roots y). Until 29 November 2026 such a program had no structural seeds, and its
+        // solve took the circle counts: (x - 2^1030) q^3 - 2 for Mandelbrot's q = p_5 took 99 s, against 0.6 s for
+        // (x - 2^900) q^3 - 2.
+        if (f.empty() && wide_ready)
+            f = common_scale(recurrence_coefficients(program, wide_constants, above, recurrence->base, d,
+                                                     Wide{machine::BlockDouble(r.re), machine::BlockDouble(r.im)}));
         if (f.empty())
             continue;
         for (const auto &y : small_roots(f)) {
@@ -459,11 +516,29 @@ bool seeds_at(acb_ptr out, const Program &program, uint64_t degree, const mag_t 
     // The leftover seeds on the root bound's circle.
     const double bound = mag_get_d(root_bound);
     const uint64_t leftover = degree - seeded;
-    for (uint64_t j = 0; j < leftover; ++j)
-        seeds.push_back(unit(j, leftover) * C{bound, 0});
-    spread_duplicates(seeds);
-    for (uint64_t i = 0; i < degree; ++i)
-        acb_set_d_d(out + static_cast<slong>(i), seeds[i].re, seeds[i].im);
+    if (std::isfinite(bound)) {
+        for (uint64_t j = 0; j < leftover; ++j)
+            seeds.push_back(unit(j, leftover) * C{bound, 0});
+        if (!place(out, seeds))
+            return false;
+    } else {
+        // A bound beyond binary64's range: the structural seeds as above, the leftover ones on the bound's circle
+        // from the bound itself in Arb (a binary64 bound is infinite; 29 November 2026).
+        if (!place(out, seeds))
+            return false;
+        Float radius, part;
+        arf_set_mag(radius.value(), root_bound);
+        for (uint64_t j = 0; j < leftover; ++j) {
+            const C u = unit(j, leftover);
+            const acb_ptr z = out + static_cast<slong>(seeded + j);
+            arf_set_d(part.value(), u.re);
+            arf_mul(arb_midref(acb_realref(z)), radius.value(), part.value(), 64, ARF_RND_NEAR);
+            arf_set_d(part.value(), u.im);
+            arf_mul(arb_midref(acb_imagref(z)), radius.value(), part.value(), 64, ARF_RND_NEAR);
+            mag_zero(arb_radref(acb_realref(z)));
+            mag_zero(arb_radref(acb_imagref(z)));
+        }
+    }
     ++report.levels;
     if (depth == 0) {
         report.base_degree = q_degree;

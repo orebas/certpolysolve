@@ -183,7 +183,7 @@ static PiecewiseAdmission admit_impl(const DensePolynomial &input, const cps_opt
     return admit_enclosed(
         std::move(result), options, policy,
         [&](slong bits, std::optional<uint64_t> bend, const std::function<bool(uint64_t)> &beyond) {
-            return estimate_piecewise_models(polynomial.value(), bits, bend, beyond);
+            return estimate_piecewise_models(polynomial.value(), bits, bend, beyond, policy.ring_policy);
         },
         [&] { return nonzero_part_squarefree_modular(input, options); });
 }
@@ -212,7 +212,8 @@ static PiecewiseAdmission admit_terms(const cps_polynomial &input, const cps_opt
     return admit_enclosed(
         std::move(result), options, policy,
         [&](slong bits, std::optional<uint64_t> bend, const std::function<bool(uint64_t)> &beyond) {
-            return estimate_piecewise_models(std::span<const std::pair<slong, ComplexBall>>(terms), bits, bend, beyond);
+            return estimate_piecewise_models(std::span<const std::pair<slong, ComplexBall>>(terms), bits, bend, beyond,
+                                             policy.ring_policy);
         },
         [] { return false; });
 }

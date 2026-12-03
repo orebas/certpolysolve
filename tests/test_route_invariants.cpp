@@ -1,5 +1,6 @@
 #include "solve/prepared_piecewise.hpp"
 #include "solve/policies.hpp"
+#include "solve/complex_query.hpp"
 #include "numeric/arithmetic/polynomial_arithmetic.hpp"
 #include "internal.hpp"
 #include "exact_winding_api.hpp"
@@ -89,6 +90,30 @@ int main() {
             config.local_band_error = config.aligned_polish = true;
             d::PiecewiseRootStatistics statistics;
             verify(d::solve_prepared_piecewise_roots(certpolysolve::detail::dense(*input.get()), options, statistics, config), known);
+        }
+        // Every public method labels a region nonreal when its imaginary ends exclude zero (29 November 2026:
+        // piecewise publication left such regions unknown, the global driver did not), on 33 planted roots with real
+        // and nonreal ones.
+        {
+            std::vector<Complex> planted;
+            for (int j = -16; j <= 16; ++j) planted.push_back(Complex(Rational(j, 4), Rational(j % 3, 2)));
+            // A dense degree-600 input with small Gaussian-integer coefficients, which piecewise solves.
+            ComplexPolynomial dense(601, Complex(0));
+            for (int k = 0; k <= 600; ++k) dense[k] = Complex(k % 7 - 3, (k * k) % 5 - 2);
+            dense[600] = Complex(1);
+            const auto inputs = {reference::input(from_roots(planted)), reference::input(dense)};
+            for (const auto &input : inputs)
+                for (const auto method : {CPS_METHOD_AUTO, CPS_METHOD_CLASSICAL, CPS_METHOD_SECULAR, CPS_METHOD_PIECEWISE}) {
+                    cps_options options;
+                    options.method = method;
+                    const auto answer = d::solve_complex_query(d::dense(*input.get()), options);
+                    require(answer.complete, "a nonreal-label solve did not complete");
+                    for (const auto &root : answer.roots) {
+                        const bool off_axis = arf_sgn(root.endpoints[2].value()) > 0 || arf_sgn(root.endpoints[3].value()) < 0;
+                        require(!off_axis || root.realness == CPS_NONREAL,
+                                ("method " + std::to_string(method) + " left a region off the axis unlabelled").c_str());
+                    }
+                }
         }
         std::cout << "exact planted-root route, rotation, scale, multiplicity, realness and resume checks passed\n";
     } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }

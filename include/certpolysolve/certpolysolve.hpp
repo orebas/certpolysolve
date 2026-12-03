@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <format>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -74,6 +75,39 @@ inline std::string double_text(double v) {
     while (m % 2 == 0) m /= 2, ++e; // an odd mantissa: one text for one value (0.5 is "1@-1")
     return std::to_string(m) + "@" + std::to_string(e);
 }
+// Whether a literal of the coefficient grammar (docs/api.md, Numbers) is zero, read from its text alone: 0/q with q an
+// integer other than 0, 0@e, or a decimal whose digits are all 0, spaces around it allowed. Text the grammar refuses
+// is no number, and not zero.
+inline bool zero_literal(std::string_view t) {
+    constexpr std::string_view spaces = " \t\r\n";
+    const auto first = t.find_first_not_of(spaces);
+    if (first == std::string_view::npos) return false;
+    t = t.substr(first, t.find_last_not_of(spaces) - first + 1);
+    const auto unsigned_part = [](std::string_view s) {
+        if (!s.empty() && (s.front() == '+' || s.front() == '-')) s.remove_prefix(1);
+        return s;
+    };
+    const auto digits = [](std::string_view s, std::string_view allowed) {
+        return !s.empty() && s.find_first_not_of(allowed) == std::string_view::npos;
+    };
+    const auto integer = [&](std::string_view s) { return digits(unsigned_part(s), "0123456789"); };
+    const auto zero_integer = [&](std::string_view s) { return digits(unsigned_part(s), "0"); };
+    if (const auto slash = t.find('/'); slash != std::string_view::npos) {
+        const auto q = t.substr(slash + 1);
+        return zero_integer(t.substr(0, slash)) && integer(q) && !zero_integer(q);
+    }
+    if (const auto at = t.find('@'); at != std::string_view::npos)
+        return zero_integer(t.substr(0, at)) && integer(t.substr(at + 1));
+    const auto e = t.find_first_of("eE");
+    if (e != std::string_view::npos && !integer(t.substr(e + 1))) return false;
+    // mantissa = digit+ ( "." digit* )? | "." digit+, every digit 0
+    const auto mantissa = unsigned_part(t.substr(0, e));
+    const auto point = mantissa.find('.');
+    if (point == std::string_view::npos) return digits(mantissa, "0");
+    const auto whole = mantissa.substr(0, point), fraction = mantissa.substr(point + 1);
+    return (whole.empty() || digits(whole, "0")) && (fraction.empty() || digits(fraction, "0")) &&
+           !(whole.empty() && fraction.empty());
+}
 // A C call that writes text (buffer, size, length): the whole text.
 template <class Call> std::string text(Call &&call) {
     size_t length = 0;
@@ -110,7 +144,8 @@ class Number {
     }
     const std::string &real() const noexcept { return real_; }
     const std::string &imag() const noexcept { return imag_; }
-    bool is_real() const noexcept { return imag_ == "0"; }
+    // The imaginary part is zero, however written ("0", "0.0", "0/7", "0@5").
+    bool is_real() const noexcept { return detail::zero_literal(imag_); }
 };
 
 // A polynomial's coefficient: an exact number, or a ball (a number known within a radius; ball() makes one).
@@ -119,7 +154,8 @@ struct Coefficient {
     Number real_radius, imag_radius;
     Coefficient() = default;
     template <class T> requires std::constructible_from<Number, T> Coefficient(T &&v) : value(std::forward<T>(v)) {}
-    bool exact() const noexcept { return real_radius.real() == "0" && imag_radius.real() == "0"; }
+    // Both radii are zero, however written.
+    bool exact() const noexcept { return detail::zero_literal(real_radius.real()) && detail::zero_literal(imag_radius.real()); }
 };
 // value +/- radius (for a complex value, radius on each part), or with a radius for each part.
 inline Coefficient ball(Number value, Number radius) {
@@ -138,9 +174,14 @@ inline Coefficient ball(Number value, Number real_radius, Number imag_radius) {
 enum class Rounding { down, nearest, up };
 
 // An exact root end m 2^e: a value you keep, compare exactly (with another Dyadic, an integer or a double), round
-// to a double, or write exactly ("p/q") or in decimal.
+// to a double, or write exactly ("p/q") or in decimal. Every end a solve returns is a number. One you make may not be
+// (a NaN, an infinity, text that is no number), nor a midpoint or width whose exact value is too large to write: such
+// a Dyadic behaves as a double's NaN does. ok() is false, it compares unordered with everything, itself included (only
+// != is true), and it is NaN as a double.
 class Dyadic {
     std::string mantissa_ = "0", exponent_ = "0";
+    // A text the library wrote, or the exact "m@e" where it wrote none for a number.
+    std::string or_exact(std::string t) const { return t.empty() && ok() ? mantissa_ + "@" + exponent_ : t; }
 
   public:
     Dyadic() = default;
@@ -161,23 +202,37 @@ class Dyadic {
     cps_dyadic_view view() const noexcept { return {mantissa_.c_str(), exponent_.c_str()}; }
     const std::string &mantissa() const noexcept { return mantissa_; }
     const std::string &exponent() const noexcept { return exponent_; }
+    // Whether this is a number (above).
+    bool ok() const {
+        int c = 0;
+        const cps_error e = cps_dyadic_compare(view(), view(), &c);
+        detail::memory(e);
+        return e == CPS_OK;
+    }
+    // NaN where this is no number.
     double to_double(Rounding r = Rounding::nearest) const {
         double d = 0;
-        detail::memory(cps_dyadic_to_double(view(), static_cast<cps_rounding>(r), &d));
-        return d;
+        const cps_error e = cps_dyadic_to_double(view(), static_cast<cps_rounding>(r), &d);
+        detail::memory(e);
+        return e == CPS_OK ? d : std::numeric_limits<double>::quiet_NaN();
     }
-    // The exact value, "p/q" or "p" in lowest terms.
+    // The exact value: "p/q" or "p" in lowest terms, or "m@e" (which parse reads back, and a Number takes) where an
+    // integer of the fraction is too large to write. Empty where this is no number.
     std::string to_string() const {
-        return detail::text([&](char *b, size_t n, size_t *l) { return cps_dyadic_rational(view(), b, n, l); });
+        return or_exact(detail::text([&](char *b, size_t n, size_t *l) { return cps_dyadic_rational(view(), b, n, l); }));
     }
-    // Decimal, at most `digits` significant digits, as std::format("{:.N}") writes a double (cps_dyadic_format).
+    // Decimal, at most `digits` significant digits, as std::format("{:.N}") writes a double (cps_dyadic_format), or the
+    // exact "m@e" beyond the decimals' range (about 2^(+-2^30)). Empty where this is no number.
     std::string format(unsigned digits) const {
-        return detail::text([&](char *b, size_t n, size_t *l) { return cps_dyadic_format(view(), digits ? digits : 1, b, n, l); });
+        return or_exact(detail::text([&](char *b, size_t n, size_t *l) { return cps_dyadic_format(view(), digits ? digits : 1, b, n, l); }));
     }
-    friend std::strong_ordering operator<=>(const Dyadic &a, const Dyadic &b) {
+    // Exact; unordered where either is no number.
+    friend std::partial_ordering operator<=>(const Dyadic &a, const Dyadic &b) {
         int c = 0;
-        detail::memory(cps_dyadic_compare(a.view(), b.view(), &c));
-        return c < 0 ? std::strong_ordering::less : c > 0 ? std::strong_ordering::greater : std::strong_ordering::equal;
+        const cps_error e = cps_dyadic_compare(a.view(), b.view(), &c);
+        detail::memory(e);
+        if (e != CPS_OK) return std::partial_ordering::unordered;
+        return c < 0 ? std::partial_ordering::less : c > 0 ? std::partial_ordering::greater : std::partial_ordering::equivalent;
     }
     friend bool operator==(const Dyadic &a, const Dyadic &b) { return (a <=> b) == 0; }
 };
@@ -218,7 +273,8 @@ struct Root {
     Realness realness = Realness::unknown;
     std::string certificate;
     // The box's centre rounded to doubles, for any region: what printing shows. Not a root's value unless value is
-    // set (then the two are equal); a cluster's centre, or overflowing to infinity, is possible.
+    // set (then the two are equal); a cluster's centre, or overflowing to infinity, is possible, and so is NaN where
+    // an interval's exact midpoint is too large to write (Dyadic).
     std::complex<double> centre() const { return {box.real.mid().to_double(), box.imag.mid().to_double()}; }
 };
 
@@ -367,7 +423,7 @@ struct Options {
     std::stop_token stop{};                     // advanced: cancellation from another thread
     std::optional<uint64_t> work_budget{};      // advanced: work units (empty or 0: the automatic budget)
     std::optional<uint64_t> cell_budget{};      // advanced: live cells (empty or 0: CPS_DEFAULT_LIVE_CELLS)
-    std::optional<uint64_t> iteration_budget{}; // advanced: sweeps (empty: none)
+    std::optional<uint64_t> iteration_budget{}; // advanced: sweeps of each solve (empty: none)
     std::optional<Number> absolute_tolerance{}; // advanced: also accept a region within this distance of its roots
     std::optional<ResourceLimits> resources{};  // advanced: exact-arithmetic allowances (empty: the defaults)
     uint32_t workers = 1;                       // advanced: the threads a solve may use (1: none started; the same
@@ -444,8 +500,9 @@ class Polynomial {
     }
     Polynomial(const Polynomial &o) : status_(o.status_) {
         cps_polynomial *p = nullptr;
-        detail::memory(cps_polynomial_copy(o.get(), &p));
+        const cps_error e = cps_polynomial_copy(o.get(), &p);
         handle_.reset(p);
+        fail(e); // a refused copy (of a moved-from polynomial) remembers why
     }
     Polynomial &operator=(const Polynomial &o) {
         if (this != &o) *this = Polynomial(o);
@@ -633,14 +690,19 @@ class SecularEquation {
 // numbers. A bad value is remembered (ok(), status()).
 class Program;
 class ProgramValue {
+    // The program being recorded and its first mistake, shared by the Program and every value recorded into it: the
+    // program lives while any of them does.
     struct Recording {
-        cps_program *program = nullptr;
+        std::shared_ptr<cps_program> program;
         std::string status;
     };
     std::shared_ptr<Recording> recording_;
     uint64_t node_ = 0;
     friend class Program;
     ProgramValue(std::shared_ptr<Recording> r, uint64_t node) : recording_(std::move(r)), node_(node) {}
+    // The program recorded into; null for a moved-from value, which has no recording: the C calls refuse it, and what
+    // is made from it has no recording either, so a program that reads it is refused (apply, Program::from).
+    cps_program *program() const noexcept { return recording_ ? recording_->program.get() : nullptr; }
     // One recorded operation: call(&node) adds it to the program and writes its node. The call is made here, before the
     // node is read. (As record(call(..., &n), n) the two were arguments of one call, whose order C++ leaves open: GCC
     // read n first, and every program recorded through Program::from became the variable alone; 19 October 2026.)
@@ -648,23 +710,22 @@ class ProgramValue {
         uint64_t node = 0;
         const cps_error e = call(&node);
         detail::memory(e);
-        if (e != CPS_OK && recording_->status.empty()) recording_->status = cps_last_error();
+        if (e != CPS_OK && recording_ && recording_->status.empty()) recording_->status = cps_last_error();
         return ProgramValue(recording_, e == CPS_OK ? node : node_);
     }
     ProgramValue constant(const Number &c) const {
-        return record([&](uint64_t *node) {
-            return cps_program_constant(recording_->program, c.real().c_str(), c.imag().c_str(), node);
-        });
+        return record([&](uint64_t *node) { return cps_program_constant(program(), c.real().c_str(), c.imag().c_str(), node); });
     }
     // The recording's first mistake, kept; the value stays this one.
     ProgramValue refuse(const char *why) const {
-        if (recording_->status.empty()) recording_->status = why;
+        if (recording_ && recording_->status.empty()) recording_->status = why;
         return *this;
     }
     template <class Call> ProgramValue apply(Call call, const ProgramValue &b) const {
         // A node number means something only in its own program: an operand recorded by another one is refused.
-        if (b.recording_ != recording_) return refuse("an operand belongs to another program's recording");
-        return record([&](uint64_t *node) { return call(recording_->program, node_, b.node_, node); });
+        if (b.recording_ != recording_)
+            return refuse(b.recording_ ? "an operand belongs to another program's recording" : "an operand was moved from");
+        return record([&](uint64_t *node) { return call(program(), node_, b.node_, node); });
     }
     template <class T> ProgramValue lift(const T &c) const {
         if constexpr (std::is_same_v<T, ProgramValue>) return c;
@@ -676,7 +737,7 @@ class ProgramValue {
     friend ProgramValue operator-(const ProgramValue &a, const ProgramValue &b) { return a.apply(cps_program_subtract, b); }
     friend ProgramValue operator*(const ProgramValue &a, const ProgramValue &b) { return a.apply(cps_program_multiply, b); }
     friend ProgramValue operator-(const ProgramValue &a) {
-        return a.record([&](uint64_t *node) { return cps_program_negate(a.recording_->program, a.node_, node); });
+        return a.record([&](uint64_t *node) { return cps_program_negate(a.program(), a.node_, node); });
     }
     template <class T> requires std::constructible_from<Number, T> friend ProgramValue operator+(const ProgramValue &a, const T &b) { return a + a.lift(b); }
     template <class T> requires std::constructible_from<Number, T> friend ProgramValue operator+(const T &a, const ProgramValue &b) { return b.lift(a) + b; }
@@ -691,17 +752,16 @@ class ProgramValue {
     friend ProgramValue pow(const ProgramValue &a, uint64_t exponent) {
         if (exponent == 0) return a.constant(Number(1));
         if (exponent == 1) return a;
-        return a.record([&](uint64_t *node) { return cps_program_power(a.recording_->program, a.node_, exponent, node); });
+        return a.record([&](uint64_t *node) { return cps_program_power(a.program(), a.node_, exponent, node); });
     }
 };
 
 class Program {
     std::shared_ptr<ProgramValue::Recording> recording_;
-    std::shared_ptr<cps_program> handle_;
     void own(cps_program *p) {
-        handle_.reset(p, cps_program_destroy);
+        std::shared_ptr<cps_program> handle(p, cps_program_destroy); // owned first: a failure below frees it
         recording_ = std::make_shared<ProgramValue::Recording>();
-        recording_->program = p;
+        recording_->program = std::move(handle);
     }
 
   public:
@@ -726,7 +786,7 @@ class Program {
     template <class Callable> static Program from(Callable &&f) {
         Program program;
         uint64_t x = 0;
-        const cps_error e = cps_program_variable(program.handle_.get(), &x);
+        const cps_error e = cps_program_variable(program.recording_->program.get(), &x);
         detail::memory(e);
         if (e != CPS_OK) {
             program.recording_->status = cps_last_error();
@@ -738,14 +798,19 @@ class Program {
             if (program.recording_->status.empty()) program.recording_->status = "the program's result was not recorded by it";
             return program;
         }
-        const cps_error out = cps_program_set_output(program.handle_.get(), result.node_);
+        const cps_error out = cps_program_set_output(program.recording_->program.get(), result.node_);
         detail::memory(out);
         if (out != CPS_OK && program.recording_->status.empty()) program.recording_->status = cps_last_error();
         return program;
     }
-    bool ok() const noexcept { return recording_->status.empty(); }
-    const std::string &status() const noexcept { return recording_->status; }
-    const cps_program *get() const noexcept { return handle_.get(); }
+    // A moved-from Program has no recording: its getters answer as a moved-from Polynomial's (ok, no status, no
+    // handle), and its solve is the C call's refusal of a null program.
+    bool ok() const noexcept { return !recording_ || recording_->status.empty(); }
+    const std::string &status() const noexcept {
+        static const std::string none;
+        return recording_ ? recording_->status : none;
+    }
+    const cps_program *get() const noexcept { return recording_ ? recording_->program.get() : nullptr; }
 };
 
 namespace detail {
@@ -814,6 +879,12 @@ struct Settings {
         memory(e);
         if (e != CPS_OK && error.empty()) error = cps_last_error();
     }
+    // An option that is one real number: its setter is given the text of the real part, and a number with an
+    // imaginary part is refused, not shortened to its real part.
+    template <class Set> void check_real(const ::certpolysolve::Number &v, const char *name, Set set) {
+        if (v.is_real()) check(set(v.real().c_str()));
+        else if (error.empty()) error = std::string("the ") + name + " must be a real number";
+    }
 };
 inline std::unique_ptr<Settings> settings(const ::certpolysolve::Options &o, bool real_only, const ::certpolysolve::Region *region) {
     auto s = std::make_unique<Settings>();
@@ -824,14 +895,16 @@ inline std::unique_ptr<Settings> settings(const ::certpolysolve::Options &o, boo
     s->check(cps_options_set_max_work_bits(raw, o.max_bits));
     if (o.time_limit.count() != 0) s->check(cps_options_set_time_limit(raw, o.time_limit.count()));
     if (o.goal) {
-        if (o.goal->radius()) s->check(cps_options_set_cluster_radius(raw, o.goal->radius()->real().c_str()));
+        if (o.goal->radius())
+            s->check_real(*o.goal->radius(), "cluster radius", [&](const char *r) { return cps_options_set_cluster_radius(raw, r); });
         else s->check(cps_options_set_goal(raw, o.goal->value()));
     }
     s->check(cps_options_set_method(raw, static_cast<int>(o.method)));
     if (o.work_budget) s->check(cps_options_set_work_budget(raw, *o.work_budget));
     if (o.cell_budget) s->check(cps_options_set_live_cells(raw, *o.cell_budget));
     if (o.iteration_budget) s->check(cps_options_set_max_iterations(raw, *o.iteration_budget));
-    if (o.absolute_tolerance) s->check(cps_options_set_absolute_tolerance(raw, o.absolute_tolerance->real().c_str()));
+    if (o.absolute_tolerance)
+        s->check_real(*o.absolute_tolerance, "absolute tolerance", [&](const char *r) { return cps_options_set_absolute_tolerance(raw, r); });
     if (o.resources) s->check(cps_options_set_resource_limits(raw, &*o.resources));
     if (o.workers != 1) s->check(cps_options_set_workers(raw, o.workers));
     if (real_only) s->check(cps_options_set_real_only(raw, 1));
@@ -916,7 +989,7 @@ inline TermText term_text(const ::certpolysolve::Coefficient &c, uint64_t expone
 } // namespace detail
 } // namespace certpolysolve
 
-// Printing: a Dyadic in decimal ({} 17 significant digits, {:.N} N digits); an Interval "[lo, hi]"; a Root its centre
+// Printing: a Dyadic in decimal ({} 17 significant digits, {:.N} N digits; "m@e" as format() says); an Interval "[lo, hi]"; a Root its centre
 // ({} to double precision, {:.N} with N digits from the exact box); a Stop its name; a Number or a Coefficient
 // exactly ("-1/3", "1 - 2i", "3/4 +/- 1/1000"); a Polynomial descending, exact ("x^3 - (1/2)x - 7/3").
 namespace certpolysolve::detail {

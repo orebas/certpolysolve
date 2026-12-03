@@ -109,6 +109,18 @@ int main() {
                     std::string(c.text) + ": the budget charged is not the significand's bits and the exponent's");
             ++checked;
         }
+        // A value no GMP integer holds (its expansion estimate above 2^31 - 1 limbs) is refused whatever the budget,
+        // and the budget is not charged: 10^(10^12), 10^-(10^12), and 2^(e - 1) with e the bound, the least binary
+        // exponent refused (its estimate counts one bit for the numerator 1 and one for the denominator 1).
+        const std::string least_refused = "1@" + std::to_string(d::resources::representable_integer_bits - 1);
+        for (const std::string &text : {std::string("1e1000000000000"), std::string("-3e-1000000000000"), least_refused}) {
+            const d::Number x(text);
+            uint64_t left = UINT64_MAX;
+            d::Rational q;
+            require(!x.rational_with_budget(q.value(), left, true) && left == UINT64_MAX,
+                    text + ": expanded past the integers GMP holds");
+            ++checked;
+        }
         // enclose: integer significands of 1 to 448 bits (longer than most of the precisions), binary and decimal
         // exponents, and fractions and decimals on the general path.
         uint64_t enclosed = 0;

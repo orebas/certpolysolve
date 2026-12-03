@@ -26,8 +26,10 @@ struct PiecewiseWork {
     double polish_bounds = 0; // local model error bounds while polishing
     ChartCertificateWork certificate;
     double finisher = 0;    // the source finisher's evaluation terms
+    double finisher_machine = 0; // the finisher's compensated tier: coefficients its passes go over (binary64)
     double finisher_preparation = 0; // the finisher's source enclosure, per coefficient
     double walk = 0;        // owners examined when a finishing cohort is formed
+    double scheduling = 0;  // fixed-word ledger and dry geometry operations; buy no chart-construction credit
     template <class Op> PiecewiseWork &combine(const PiecewiseWork &other, Op op) {
         op(enclosures, other.enclosures); op(grid, other.grid); op(weights, other.weights);
         op(recurrence, other.recurrence); op(butterflies, other.butterflies);
@@ -35,7 +37,9 @@ struct PiecewiseWork {
         op(interactions, other.interactions); op(polish, other.polish); op(polish_bounds, other.polish_bounds);
         op(certificate.bounds, other.certificate.bounds); op(certificate.jets, other.certificate.jets);
         op(certificate.shrinks, other.certificate.shrinks); op(finisher, other.finisher);
+        op(finisher_machine, other.finisher_machine);
         op(finisher_preparation, other.finisher_preparation); op(walk, other.walk);
+        op(scheduling, other.scheduling);
         return *this;
     }
     PiecewiseWork &operator+=(const PiecewiseWork &other) {
@@ -47,7 +51,7 @@ struct PiecewiseWork {
     double total() const {
         return enclosures + grid + weights + recurrence + butterflies + count + restriction + machine +
                interactions + polish + polish_bounds + certificate.bounds + certificate.jets + certificate.shrinks +
-               finisher + finisher_preparation + walk;
+               finisher + finisher_machine + finisher_preparation + walk + scheduling;
     }
     bool operator==(const PiecewiseWork &) const = default;
 };
@@ -78,6 +82,11 @@ struct PiecewiseWorkFactors {
     double jets = 0.96;
     double shrinks = 45.4;
     double finisher = 0.145;
+    // One coefficient of one pass of the finisher's compensated tier made for a group of points together (the
+    // kernel's four points at a time): 3.6 to 4.0 ns in a loop of such passes for degrees 1,024 to 262,144, and 4.2
+    // in a solve of degree 65,536 with the proofs that follow them (20 November 2026, beside other work). A pass
+    // made for one point alone counts five of these (PiecewiseFinisherSource::alone_passes).
+    double finisher_machine = 4.0;
     double finisher_preparation = 12.6;
     double walk = 156;
 };
@@ -105,10 +114,10 @@ inline double construction_work(const PiecewiseWork &w) {
 }
 inline double counted_work(const PiecewiseWork &w) {
     const auto &f = piecewise_work_factors;
-    return construction_work(w) + f.enclosures * w.enclosures + f.count * w.count +
+    return construction_work(w) + f.grid * w.scheduling + f.enclosures * w.enclosures + f.count * w.count +
            f.restriction * w.restriction + f.machine * w.machine + f.interactions * w.interactions +
            f.polish * w.polish + f.polish_bounds * w.polish_bounds + f.bounds * w.certificate.bounds + f.jets * w.certificate.jets +
-           f.shrinks * w.certificate.shrinks + f.finisher * w.finisher + f.finisher_preparation * w.finisher_preparation +
-           f.walk * w.walk;
+           f.shrinks * w.certificate.shrinks + f.finisher * w.finisher + f.finisher_machine * w.finisher_machine +
+           f.finisher_preparation * w.finisher_preparation + f.walk * w.walk;
 }
 } // namespace certpolysolve::detail

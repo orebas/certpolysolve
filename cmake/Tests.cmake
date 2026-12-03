@@ -45,6 +45,40 @@ add_executable(test_piecewise_adaptive_taylor tests/test_piecewise_adaptive_tayl
 target_include_directories(test_piecewise_adaptive_taylor PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
 target_link_libraries(test_piecewise_adaptive_taylor PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
 add_test(NAME piecewise_adaptive_taylor COMMAND test_piecewise_adaptive_taylor)
+add_executable(test_piecewise_divisor tests/test_piecewise_divisor.cpp)
+target_include_directories(test_piecewise_divisor PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_piecewise_divisor PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME piecewise_divisor COMMAND test_piecewise_divisor)
+add_executable(test_piecewise_goal_rows tests/test_piecewise_goal_rows.cpp)
+target_include_directories(test_piecewise_goal_rows PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_piecewise_goal_rows PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME piecewise_goal_rows COMMAND test_piecewise_goal_rows)
+add_executable(test_jet_model tests/test_jet_model.cpp)
+target_include_directories(test_jet_model PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_jet_model PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME jet_model COMMAND test_jet_model)
+add_executable(test_piecewise_cluster_jets tests/test_piecewise_cluster_jets.cpp)
+target_include_directories(test_piecewise_cluster_jets PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_piecewise_cluster_jets PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME piecewise_cluster_jets COMMAND test_piecewise_cluster_jets)
+add_executable(test_piecewise_counted_recenter tests/test_piecewise_counted_recenter.cpp)
+target_include_directories(test_piecewise_counted_recenter PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_piecewise_counted_recenter PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME piecewise_counted_recenter COMMAND test_piecewise_counted_recenter)
+set_tests_properties(piecewise_counted_recenter PROPERTIES TIMEOUT 180 LABELS "correctness")
+
+# Each test source by its literal name: the public tree ships only the test sources that the build files name, so a
+# name composed in a loop would leave the file out of it.
+add_executable(test_piecewise_residual_source tests/test_piecewise_residual_source.cpp)
+target_include_directories(test_piecewise_residual_source PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_piecewise_residual_source PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME piecewise_residual_source COMMAND test_piecewise_residual_source)
+set_tests_properties(piecewise_residual_source PROPERTIES TIMEOUT 180 LABELS "correctness")
+add_executable(test_piecewise_residual_finisher tests/test_piecewise_residual_finisher.cpp)
+target_include_directories(test_piecewise_residual_finisher PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_piecewise_residual_finisher PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME piecewise_residual_finisher COMMAND test_piecewise_residual_finisher)
+set_tests_properties(piecewise_residual_finisher PROPERTIES TIMEOUT 180 LABELS "correctness")
 set_tests_properties(piecewise_adaptive_taylor PROPERTIES TIMEOUT 120)
 add_executable(test_piecewise_diagnostics tests/test_piecewise_diagnostics.cpp)
 target_include_directories(test_piecewise_diagnostics PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
@@ -146,8 +180,11 @@ target_link_libraries(test_refinement_state PRIVATE certpolysolve_core CertPolyS
 add_test(NAME refinement_state COMMAND test_refinement_state)
 if(CERTPOLYSOLVE_SANITIZERS)
     # The full Debug ASan/UBSan regression takes 232 s on the qualification host.
-    # Round that to four minutes and allow twice it; the ordinary build keeps 60 s.
+    # Round that to four minutes and allow twice it.
     set_tests_properties(refinement_state PROPERTIES TIMEOUT 480)
+elseif(MSVC)
+    # The Windows Release CI run reached the ordinary 60 s limit.
+    set_tests_properties(refinement_state PROPERTIES TIMEOUT 120)
 else()
     set_tests_properties(refinement_state PROPERTIES TIMEOUT 60)
 endif()
@@ -179,6 +216,7 @@ target_include_directories(test_exact_complex PRIVATE src include "${CERTPOLYSOL
 target_link_libraries(test_exact_complex PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT Threads::Threads)
 add_test(NAME exact_complex COMMAND test_exact_complex)
 add_executable(test_factor_pass tests/test_factor_pass.cpp)
+target_compile_features(test_factor_pass PRIVATE cxx_std_20)
 target_include_directories(test_factor_pass PRIVATE src include)
 add_test(NAME factor_pass COMMAND test_factor_pass)
 
@@ -263,7 +301,7 @@ endif()
 add_test(NAME meter_tables COMMAND test_meter_tables)
 set_tests_properties(meter_tables PROPERTIES TIMEOUT 120 LABELS "correctness;quick")
 # Aberth's step (src/numeric/candidates/aberth_step.hpp): the operations the kernels share against the code they replaced at each
-# kernel, bit for bit, with the library's floating-point flags (W8's S10).
+# kernel, bit for bit, with the library's floating-point options (W8's S10).
 add_executable(test_aberth_step tests/test_aberth_step.cpp)
 target_compile_features(test_aberth_step PRIVATE cxx_std_20)
 target_include_directories(test_aberth_step PRIVATE src include)
@@ -273,21 +311,13 @@ if(MSVC)
 else()
     target_compile_options(test_aberth_step PRIVATE -Wall -Wextra)
     certpolysolve_strict_floating_point(test_aberth_step)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        # The test reads the floating-point flags around each kernel call (feclearexcept, then fetestexcept).
-        # C++ gives that no meaning without FENV_ACCESS, and Clang at -O3 moves floating-point operations across
-        # those calls, so which flags a window sees depends on the code's arrangement: on 24 October the same
-        # source passed and failed on an unrelated edit of the test. This option pins the operations in place.
-        # GCC keeps them in place by default (-ftrapping-math), and MSVC under /fp:strict.
-        target_compile_options(test_aberth_step PRIVATE -ffp-exception-behavior=strict)
-    endif()
 endif()
 add_test(NAME aberth_step COMMAND test_aberth_step)
 set_tests_properties(aberth_step PROPERTIES TIMEOUT 120 LABELS "correctness;quick")
 # A kernel's variants against its reference (src/platform/kernel_variant.hpp): the four-point AVX2 kernels of the
 # compensated certificate and of the machine iteration return the reference's bits, and the certificate attempt and the
 # machine engine give the same results under either. It builds PreparedJets' reference loop itself, so it takes the
-# library's floating-point flags, and it reads the floating-point flags around kernel calls, as test_aberth_step does.
+# library's floating-point options.
 add_executable(test_kernel_variants tests/test_kernel_variants.cpp)
 target_compile_features(test_kernel_variants PRIVATE cxx_std_20)
 target_include_directories(test_kernel_variants PRIVATE src include)
@@ -297,12 +327,29 @@ if(MSVC)
 else()
     target_compile_options(test_kernel_variants PRIVATE -Wall -Wextra)
     certpolysolve_strict_floating_point(test_kernel_variants)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(test_kernel_variants PRIVATE -ffp-exception-behavior=strict)
-    endif()
 endif()
 add_test(NAME kernel_variants COMMAND test_kernel_variants)
 set_tests_properties(kernel_variants PROPERTIES TIMEOUT 300 LABELS "correctness;quick")
+# The library refuses a build that may rewrite its floating-point arithmetic (src/platform/ieee_arithmetic.hpp): a
+# file that includes the header compiles under the ordinary options and stops with the header's message under
+# /fp:fast, -ffast-math or -ffinite-math-only.
+set(certpolysolve_ieee_source tests/ieee_arithmetic_build.cpp)
+set(certpolysolve_ieee_refusals fast_math_refused)
+if(MSVC)
+    set(certpolysolve_ieee_build "${CMAKE_CXX_COMPILER}" /nologo /std:c++20 /Zs /Isrc)
+    add_test(NAME ieee_arithmetic_header COMMAND ${certpolysolve_ieee_build} /fp:strict "${certpolysolve_ieee_source}")
+    add_test(NAME fast_math_refused COMMAND ${certpolysolve_ieee_build} /fp:fast "${certpolysolve_ieee_source}")
+else()
+    set(certpolysolve_ieee_build "${CMAKE_CXX_COMPILER}" -std=c++20 -fsyntax-only -Isrc)
+    add_test(NAME ieee_arithmetic_header COMMAND ${certpolysolve_ieee_build} "${certpolysolve_ieee_source}")
+    add_test(NAME fast_math_refused COMMAND ${certpolysolve_ieee_build} -ffast-math "${certpolysolve_ieee_source}")
+    add_test(NAME finite_math_refused COMMAND ${certpolysolve_ieee_build} -ffinite-math-only "${certpolysolve_ieee_source}")
+    list(APPEND certpolysolve_ieee_refusals finite_math_refused)
+endif()
+set_tests_properties(${certpolysolve_ieee_refusals} PROPERTIES
+                     PASS_REGULAR_EXPRESSION "needs IEEE 754 arithmetic as written")
+set_tests_properties(ieee_arithmetic_header ${certpolysolve_ieee_refusals} PROPERTIES
+                     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60 LABELS "correctness;quick")
 # The certificate attempt's first pass gives the same cover and counters whatever the size of its groups and
 # whichever kernel variant runs (one point a group is the pass before the groups).
 add_executable(test_attempt_groups tests/test_attempt_groups.cpp)
@@ -357,7 +404,8 @@ add_executable(test_piecewise_finisher tests/test_piecewise_finisher.cpp)
 target_include_directories(test_piecewise_finisher PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
 target_link_libraries(test_piecewise_finisher PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
 add_test(NAME piecewise_finisher COMMAND test_piecewise_finisher)
-set_tests_properties(piecewise_finisher PROPERTIES TIMEOUT 90)
+# The Windows and GCC x64 CI runs reached the previous 90 s limit.
+set_tests_properties(piecewise_finisher PROPERTIES TIMEOUT 180)
 if(CERTPOLYSOLVE_SANITIZERS)
     # The expanded exact-root oracle takes 108 s in the Debug sanitizer build;
     # allow twice the ordinary owned-only limit for both finisher modes.
@@ -481,10 +529,21 @@ target_include_directories(test_piecewise_ownership PRIVATE src include tests "$
 target_link_libraries(test_piecewise_ownership PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
 add_test(NAME piecewise_ownership COMMAND test_piecewise_ownership)
 set_tests_properties(piecewise_ownership PROPERTIES TIMEOUT 60)
+add_executable(test_certificate_publication tests/test_certificate_publication.cpp)
+target_include_directories(test_certificate_publication PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_certificate_publication PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME certificate_publication COMMAND test_certificate_publication)
+set_tests_properties(certificate_publication PROPERTIES TIMEOUT 120 LABELS "correctness;quick")
 add_executable(test_prepared_piecewise tests/test_prepared_piecewise.cpp)
 target_include_directories(test_prepared_piecewise PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
 target_link_libraries(test_prepared_piecewise PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
 add_test(NAME prepared_piecewise COMMAND test_prepared_piecewise)
+add_executable(test_piecewise_counted_certificates tests/test_piecewise_counted_certificates.cpp)
+target_include_directories(test_piecewise_counted_certificates PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_compile_options(test_piecewise_counted_certificates PRIVATE -ffp-contract=off)
+target_link_libraries(test_piecewise_counted_certificates PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME piecewise_counted_certificates COMMAND test_piecewise_counted_certificates)
+set_tests_properties(piecewise_counted_certificates PROPERTIES TIMEOUT 180 LABELS correctness)
 add_executable(test_statistics tests/test_statistics.cpp)
 target_include_directories(test_statistics PRIVATE src include)
 target_link_libraries(test_statistics PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
@@ -675,6 +734,12 @@ target_include_directories(test_prepared_structure PRIVATE src include tests "${
 target_link_libraries(test_prepared_structure PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
 add_test(NAME prepared_structure COMMAND test_prepared_structure)
 set_tests_properties(prepared_structure PROPERTIES TIMEOUT 30 LABELS "correctness;quick")
+# A method handed an input with its exact preparation answers as one that prepares for itself (PreparedInput).
+add_executable(test_prepared_input tests/test_prepared_input.cpp)
+target_include_directories(test_prepared_input PRIVATE src include tests "${CERTPOLYSOLVE_BOOST_INCLUDE_DIR}")
+target_link_libraries(test_prepared_input PRIVATE certpolysolve_core CertPolySolve::certpolysolve FLINT::FLINT)
+add_test(NAME prepared_input COMMAND test_prepared_input)
+set_tests_properties(prepared_input PROPERTIES TIMEOUT 60 LABELS "correctness;quick")
 set_tests_properties(structured PROPERTIES TIMEOUT 120)
 add_executable(test_real_refinement tests/test_real_refinement.cpp)
 # Private axis interruption and direct real-engine checks need the solver's internals.

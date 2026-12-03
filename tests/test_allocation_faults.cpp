@@ -126,6 +126,35 @@ template <class R> void program_buffers() {
     }
 }
 
+// A program text parsed while an allocation fails: CPS_OUT_OF_MEMORY and no program, never a refused text (until the
+// code review of 22 November 2026, A6, parse_program caught std::bad_alloc with the parse errors and rethrew it as
+// std::invalid_argument: CPS_INVALID_ARGUMENT), and no allocation leaked.
+void program_parse() {
+    const char *text = "PSPROGRAM 1\nx\nc 1/3 2\nmul 0 0\nadd 2 1\npow 3 2\nsub 4 0\nout 5\n";
+    unsigned failures = 0, parsed = 0;
+    for (long fault = 0; fault < 256; ++fault) {
+        const long before = live_allocations;
+        cps_program *p = nullptr;
+        remaining = fault;
+        const cps_error e = cps_program_parse(text, &p);
+        remaining = -1;
+        if (e == CPS_OUT_OF_MEMORY) {
+            reference::require(p == nullptr, "program parse: a failed parse gave a program");
+            ++failures;
+        } else if (e == CPS_OK) {
+            ++parsed;
+            cps_program_destroy(p);
+        } else {
+            throw std::runtime_error("program parse: error " + std::to_string(e) + " at allocation " +
+                                     std::to_string(fault) + ": " + cps_last_error());
+        }
+        if (live_allocations != before)
+            throw std::runtime_error("program parse: leaked an allocation at fault " + std::to_string(fault));
+    }
+    reference::require(failures > 0 && parsed > 0, "program parse: fault injection missed failure or success");
+    std::cout << "program parse: " << failures << " allocation failures, " << parsed << " parsed, no leaks\n";
+}
+
 // A solve interrupted by an allocation failure returns CPS_OUT_OF_MEMORY and publishes no result; every other
 // solve's published counts are right. (Until 18 October 2026 this injected the failures into a session's
 // advances and checked that the session refused reuse; the 0.5 API has one-shot solves only.)
@@ -136,6 +165,7 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string_view(argv[1]) == "cpp-only") return 0;
         program_buffers<double>();
         program_buffers<certpolysolve::detail::machine::BlockDouble>();
+        program_parse();
         if (argc == 2 && std::string_view(argv[1]) == "program-only") return 0;
         using namespace reference;
         const std::vector<Complex> known{{-2, 1}, {Rational(1)/3, Rational(1)/5}, {3, -2}};

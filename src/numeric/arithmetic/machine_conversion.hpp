@@ -20,7 +20,14 @@ inline bool from_arf(machine::DoubleDouble &out, const arf_t in) {
     Float high, remainder;
     arf_set_d(high.value(), out.hi);
     arf_sub(remainder.value(), in, high.value(), 128, ARF_RND_NEAR);
-    return from_arf(out.lo, remainder.value());
+    if (from_arf(out.lo, remainder.value()))
+        return true;
+    // A remainder that is not zero but rounds to zero. Below double_double_bits bits of the high part it is left out
+    // (1 + 2^-2000 is 1); otherwise leaving it out would cost more than a double-double's precision: refused.
+    if (arf_abs_bound_lt_2exp_si(remainder.value()) > std::ilogb(out.hi) - machine::double_double_bits)
+        return false;
+    out.lo = 0;
+    return true;
 }
 inline bool from_arf(machine::ScaledDouble &out, const arf_t in) {
     if (!arf_is_finite(in))

@@ -396,12 +396,18 @@ int PiecewiseAxisPass::Impl::axis_convex(const AxisChart &chart, const AxisReal 
     arb_sub(m2.value(), m2.value(), curvature_error.value(), prec);
     if (!arb_is_positive(m2.value())) return 0;
     ++axis_counters.convex;
-    // x0: Newton on q' from the middle, kept inside [a, b]; it stops when a step no longer moves x0.
-    RealBall x, d1, dd, step, lo, hi;
+    // x0: Newton on q' from the middle, kept inside [a, b]; it stops when a step no longer moves x0. The bounds
+    // below hold at x0 only where x0 lies in the interval whose convexity was proved. A part's ends a and b are
+    // balls (a bisection rounds the middle), so x0 is kept between their inner ends: the upper end of a and the lower
+    // end of b, which lie in the exact interval. Until 29 November 2026 it was kept between their midpoints, which
+    // can lie just outside it (code review of 22 November 2026, S4).
+    Float inner_lo, inner_hi;
+    arb_get_ubound_arf(inner_lo.value(), a, prec);
+    arb_get_lbound_arf(inner_hi.value(), b, prec);
+    if (arf_cmp(inner_lo.value(), inner_hi.value()) > 0) return 0;
+    RealBall x, d1, dd, step;
     arb_add(x.value(), a, b, prec);
     arb_mul_2exp_si(x.value(), x.value(), -1);
-    arb_set(lo.value(), a);
-    arb_set(hi.value(), b);
     for (slong iteration = 0; iteration < prec; ++iteration) {
         arb_poly_evaluate2(d1.value(), dd.value(), real.d[1].value(), x.value(), prec);
         if (!arb_is_nonzero(dd.value())) break;
@@ -410,8 +416,8 @@ int PiecewiseAxisPass::Impl::axis_convex(const AxisChart &chart, const AxisReal 
         arf_set(previous.value(), arb_midref(x.value()));
         arb_sub(x.value(), x.value(), step.value(), prec);
         mag_zero(arb_radref(x.value()));
-        if (arf_cmp(arb_midref(x.value()), arb_midref(lo.value())) < 0) arf_set(arb_midref(x.value()), arb_midref(lo.value()));
-        if (arf_cmp(arb_midref(x.value()), arb_midref(hi.value())) > 0) arf_set(arb_midref(x.value()), arb_midref(hi.value()));
+        if (arf_cmp(arb_midref(x.value()), inner_lo.value()) < 0) arf_set(arb_midref(x.value()), inner_lo.value());
+        if (arf_cmp(arb_midref(x.value()), inner_hi.value()) > 0) arf_set(arb_midref(x.value()), inner_hi.value());
         if (arf_equal(previous.value(), arb_midref(x.value()))) break;
     }
     // sigma f(x0) and |f'(x0)| with their errors
@@ -572,7 +578,8 @@ bool PiecewiseAxisPass::Impl::axis_refine(const AxisChart &chart, const AxisReal
         arb_mul(za.value(), a.value(), chart.model.radius.value(), precision);
         arb_add(za.value(), za.value(), acb_realref(chart.model.center.value()), precision);
         arb_abs(limit.value(), za.value());
-        arb_mul_2exp_si(limit.value(), limit.value(), -static_cast<slong>(o.bits) - 5);
+        // bits + 5 saturated (precision_sum): -bits - 5 overflowed within 5 of 2^63.
+        arb_mul_2exp_si(limit.value(), limit.value(), -resources::precision_sum(o.bits, 5));
         if (arb_le(width.value(), limit.value())) return true;
         int sm = 0;
         for (const ulong quarters : {2ul, 1ul, 3ul}) {
@@ -635,7 +642,7 @@ int PiecewiseAxisPass::Impl::axis_p_sign(size_t i, const arb_t z) const {
     axis_w(w, i, z);
     axis_value(v, axis_charts[i], axis_reals[i], w.value());
     const int sign = sign_of(v.value());
-    return arb_is_negative(z) && (axis_charts[i].model.lower_index & 1) ? -sign : sign;
+    return arb_is_negative(z) && (axis_charts[i].model.divisor_index() & 1) ? -sign : sign;
 }
 void PiecewiseAxisPass::Impl::axis_inner() {
     if (axis_inner_done || axis_side[axis_positive].chain.empty() || axis_side[axis_negative].chain.empty()) return;
@@ -660,7 +667,9 @@ void PiecewiseAxisPass::Impl::axis_inner() {
 }
 const char *PiecewiseAxisPass::Impl::axis_finish_root(AxisRoot &state, bool refined, const cps_options &o, Root &out) {
     constexpr slong goal_step = 32;
-    const slong first_goal = static_cast<slong>(o.bits) + 5;
+    // bits + 5 saturated (precision_sum): within 5 of 2^63 a plain sum wrapped negative and passed the cap test below;
+    // saturated it exceeds the cap (at most 2^62 - 1), and the loop's steps start only below it.
+    const slong first_goal = resources::precision_sum(o.bits, 5);
     for (slong goal = first_goal; ; goal += goal_step) {
         if (goal > static_cast<slong>(std::min<uint64_t>(o.max_work_bits, std::numeric_limits<slong>::max() / 2))) {
             ++stats.axis_unrefined;

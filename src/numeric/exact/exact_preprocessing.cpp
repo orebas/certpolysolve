@@ -19,11 +19,15 @@
 // Entry points: streamed_real_polynomial (SolveState::Impl::preprocess in solver.cpp, and every_root_seeded in
 // real_line_routing.cpp); squarefree_effort and squarefree_factors (preprocess); prepare_squarefree_input
 // (PreparedPiecewiseState::Impl::prepare in prepared_piecewise.cpp).
+// PreparedInput binds an input to its preparation (make), and a factor of the decomposition to the proof that it is
+// square-free (factor), for the methods that take a preparation made before them (SolveState, PreparedPiecewiseState).
 // Design notes: docs/mathematics.md ("Individual root certificates"), docs/resource-policy.md (the allowances).
 #include "numeric/exact/exact_preprocessing.hpp"
 #include "numeric/exact/modular_squarefree.hpp"
 #include "numeric/exact/power_composition.hpp"
 #include <algorithm>
+#include <chrono>
+#include <stdexcept>
 
 namespace certpolysolve::detail {
 bool streamed_real_polynomial(IntegerPolynomial &out, std::span<const Coefficient> coefficients,
@@ -166,6 +170,8 @@ SquarefreePreparation prepare_squarefree_input(const DensePolynomial &input, con
                     reduced.nonzero_squarefree = false;
                 }
                 for (auto &factor : reduced.factors) factor.power *= composition->power;
+                // The products are those of q, the polynomial in x^power.
+                reduced.products.power = composition->power;
                 reduced.zero_order = result.zero_order;
                 reduced.status += "; exact coefficient-index power reduction";
                 return reduced;
@@ -174,15 +180,23 @@ SquarefreePreparation prepare_squarefree_input(const DensePolynomial &input, con
             // the established unavailable/raw path when preparation is refused.
         }
     }
-    if (length <= result.zero_order + 2 || nonzero_part_squarefree_modular(input, options)) {
+    // Each step's product is kept (PreparationProducts) for a method that would make the same call.
+    auto &products = result.products;
+    if (length > result.zero_order + 2) {
+        // The nonzero part: nonzero_part_squarefree_modular's own span.
+        const auto proof = squarefree_modular(coefficients, options);
+        if (proof != ModularSquarefreeResult::Cancelled) products.proof = proof;
+    }
+    if (length <= result.zero_order + 2 || products.proof == ModularSquarefreeResult::Proved) {
         result.nonzero_squarefree = true;
         result.status = "nonzero part square-free by degree or modular proof";
         return result;
     }
     IntegerPolynomial real;
-    if (streamed_real_polynomial(real, coefficients, options) &&
-        options.exact_effort_fits(squarefree_effort(real))) {
-        for (auto &factor : squarefree_factors(real)) {
+    products.imported = streamed_real_polynomial(real, coefficients, options, &products.import_diagnostic);
+    if (*products.imported && options.exact_effort_fits(squarefree_effort(real))) {
+        auto found = squarefree_factors(real);
+        for (const auto &factor : found) {
             ExactInputFactor owned;
             owned.multiplicity = factor.multiplicity;
             const auto size = fmpz_poly_length(factor.polynomial.value());
@@ -192,28 +206,34 @@ SquarefreePreparation prepare_squarefree_input(const DensePolynomial &input, con
                               factor.polynomial.value()->coeffs + j);
             result.factors.push_back(std::move(owned));
         }
+        products.integer_factors = std::move(found);
         result.status = "budgeted exact real square-free preparation";
     } else {
-        auto decomposition = exact_complex_factors(coefficients, options);
+        // The split prime's test ran above on these coefficients: its verdict is handed in, and it is not run again.
+        auto decomposition = exact_complex_factors(coefficients, options, nullptr, products.proof);
         result.cancelled = decomposition.cancelled;
         result.status = decomposition.status;
-        for (auto &factor : decomposition.factors) {
+        for (const auto &factor : decomposition.factors) {
             ExactInputFactor owned;
             owned.multiplicity = factor.multiplicity;
             owned.polynomial.coefficients.resize(factor.polynomial.size());
             for (size_t j = 0; j < factor.polynomial.size(); ++j) {
-                owned.polynomial.coefficients[j].real.significand = std::move(factor.polynomial[j].real);
-                owned.polynomial.coefficients[j].imag.significand = std::move(factor.polynomial[j].imag);
+                owned.polynomial.coefficients[j].real.significand = factor.polynomial[j].real;
+                owned.polynomial.coefficients[j].imag.significand = factor.polynomial[j].imag;
             }
             result.factors.push_back(std::move(owned));
         }
         if (result.factors.empty() && !result.cancelled)
             result.status = "square-free preparation unavailable within exact algebra budget";
+        if (!decomposition.cancelled) products.gaussian = std::move(decomposition);
     }
+    if (*products.imported) products.import = std::move(real);
     if (options.cancelled() || result.cancelled) {
         result.factors.clear();
         result.cancelled = true;
         result.status = "square-free preparation cancelled";
+        // A cancelled preparation hands nothing on: a product made while the cancellation came in may be cut short.
+        products = PreparationProducts{};
     }
     if (power_composition && !result.cancelled) {
         for (auto &factor : result.factors) {
@@ -225,5 +245,30 @@ SquarefreePreparation prepare_squarefree_input(const DensePolynomial &input, con
         }
     }
     return result;
+}
+
+PreparedInput PreparedInput::make(DensePolynomial input, const cps_options &options, bool power_composition) {
+    PreparedInput made;
+    made.power_composition_ = power_composition;
+    const auto started = std::chrono::steady_clock::now();
+    made.preparation_ = prepare_squarefree_input(input, options, power_composition);
+    made.elapsed_ns_ = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+    made.input_ = std::move(input);
+    return made;
+}
+
+PreparedInput PreparedInput::factor(const PreparedInput &whole, size_t index) {
+    const auto &factor = whole.preparation_.factors.at(index);
+    if (factor.power != 1)
+        throw std::logic_error("a factor in a power of x is not an input of its own");
+    PreparedInput made;
+    made.power_composition_ = whole.power_composition_;
+    made.input_ = factor.polynomial;
+    made.preparation_.nonzero_squarefree = true;
+    made.preparation_.status = "a factor of an exact square-free decomposition";
+    // The decomposition proves it, where the modular test could also have been inconclusive.
+    made.preparation_.products.proof = ModularSquarefreeResult::Proved;
+    return made;
 }
 } // namespace certpolysolve::detail

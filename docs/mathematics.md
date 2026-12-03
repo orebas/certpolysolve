@@ -166,13 +166,39 @@ combination. Every route certifies its output against the original input.
   product that could pass `2^64` is formed. The walk stops once its total
   reaches the bound (`estimate_above_global_sweeps`); as the totals only grow,
   stopping early changes no verdict.
-- **The square-free proof.** Last, for Auto's own route, the nonzero part must
-  be proved square-free (`piecewise_squarefree_modular`) by a one-sided gcd
-  test like that of "Individual root certificates", but modulo the split prime
-  `998244353` (1 modulo 4, so `i` maps to a square root of `-1` in `F_p`;
-  `src/modular_squarefree.cpp`). A failed test proves nothing and leaves the
-  route secular; a proof chooses piecewise
-  (`piecewise-estimate-below-global-sweep-budget`).
+- **The preparation before the route.** For an exact coefficient list Auto's
+  dispatch makes the exact preparation once, before it chooses a route
+  (`ComplexQueryState::advance`, `PreparedInput`; `prepare_squarefree_input`,
+  "The piecewise method"), and hands it to the method that takes the input, so
+  that no method makes it again. The preparation sets the zero roots apart,
+  writes the nonzero part in its power of `x`, and tests it for square-freeness
+  (`squarefree_modular`) by a one-sided gcd test like that of "Individual root
+  certificates", but modulo the split prime `998244353` (1 modulo 4, so `i`
+  maps to a square root of `-1` in `F_p`; `src/modular_squarefree.cpp`). A
+  proof leaves the input one factor, and the estimate above decides its route
+  (`piecewise-estimate-below-global-sweep-budget`, or the secular route).
+- **An input that is not proved square-free.** A failed test proves nothing: the
+  input has a repeated root, or the prime was unlucky. The preparation then
+  splits the input exactly into square-free factors, one for each multiplicity.
+  Each factor of degree 3 or more is asked what the selector would say if it
+  were the input (`factor_choices`): its own estimate against the sweep budget
+  and, on real coefficients, the all-real seed check below. Each factor is then
+  solved by the route it would take as an input, piecewise or secular, a factor
+  of degree 1 or 2 by the closed forms, and a region found on a factor counts
+  with the factor's multiplicity (`piecewise-estimate-on-square-free-factors`
+  where every asked factor takes piecewise,
+  `square-free-factors-by-their-own-routes` otherwise). A factor in `x^k` is solved
+  in `y = x^k` and its roots are lifted: of degree 1 or 2 in `y` by the closed
+  forms, and otherwise by the secular route, without asking (the estimate would
+  read the polynomial in `y`). A repeated
+  root is reported with its proved multiplicity on every route. An input none of
+  whose factors takes piecewise, or one whose preparation an exact allowance
+  refused, takes the secular route on the whole input, with the preparation.
+- **Where the selector still proves for itself.** A call with no work to spend,
+  or one already cancelled, prepares nothing in the dispatch: the selector runs
+  the same test last, for its own route (`piecewise_squarefree_modular`), and
+  the method prepares at its first unit of work. So do a caller's method, a
+  term list, and a staged query.
 - **The certificate attempt first.** The global recipes begin with a
   certificate attempt (`machine_newton_cover`: a binary64 Aberth packet, then a
   certificate at each point; it succeeds when the `n` regions, each certified
@@ -355,13 +381,16 @@ is zero or `N` or `N*S` leaves binary64's range (`src/aberth_step.hpp`, with the
 table of every kernel that takes the step). A point stops when its relative step
 is below `2^-45`, or `|p(z)|` below the estimate `32(n+1)2^-53 sum_j |a_j||z|^j`
 of Horner's rounding. Sweeps come in quanta of `machine_cover_sweeps` (32), cut
-short by the call's iteration budget; another runs only while the last stopped a
+short by the solve's iteration budget; another runs only while the last stopped a
 point, others still move, and the budget (below) pays for it beside one
-certificate pass. An arithmetic failure (an invalid, divide-by-zero or overflow
-flag, a disallowed underflow, a non-finite or coincident point) restores the
-quantum's starting points; in the first quantum, or with no engine, the packet
-then runs with a separate exponent (`ScaledBinary64`), but before piecewise the
-attempt is refused; a later failure ends the packet. Nothing here is certified.
+certificate pass. An arithmetic failure (a correction or point that is not
+finite, a coincident point, or, where underflow is not allowed, a point whose
+Horner terms sum in absolute value to less than `2^-1002`, where an underflow
+could cost more than `2^-20` of Horner's rounding) restores the quantum's
+starting points; no floating-point flag is read. In the first quantum, or with
+no engine, the packet then runs with a separate exponent (`ScaledBinary64`), but
+before piecewise the attempt is refused; a later failure ends the packet.
+Nothing here is certified.
 
 A point first tries the compensated tier (`src/compensated_certificate.cpp`). It proves the same statement more
 cheaply, wherever the attempt evaluates the dense coefficients (not a sparse source). The coefficients are held once
@@ -370,6 +399,9 @@ binary64 point `x` nearest the point, `p(x)` comes from the compensated Horner s
 `s_(k+1)x+a_k=s_k+t_k` is split exactly by error-free transformations (TwoProd by a fused multiply-add, TwoSum), so
 `p(x)=s_0+E(x)` with `E(x)=sum_j t_j x^j`, and a second Horner recurrence evaluates `E`. `p'(x)` is the derivative
 recurrence on the rounded `s_k`. Every error is bounded in binary64, for every polynomial in the coefficient balls.
+A caller may also give a bound on a function left out of the polynomial (the piecewise finisher's windows of terms):
+it is added to the value's error, and the test below then counts the zeros of the polynomial plus that function,
+provided the bound holds on the test's circles, which that caller checks.
 In the normal range an operation is within a relative `2^-53`; below it a sum is exact and a product is off by at most
 `2^-1075`. No floating-point flag is read.
 
@@ -885,6 +917,37 @@ Under the maintained flags `root_model_error` takes on a rectangle, where
 smaller, the omitted terms at its own radii (`local_omitted_band_bound`) and
 `T u^k`, the tail starting at order `k` and `|w| <= u <= 1` there.
 
+On a ring with `8R <= gamma` whose band has more than `m` terms the models
+divide by `z^d` in place of `z^l` (`middle_divisor`, maintained), `d` the middle
+of the band's terms within `m/2` bits of the largest at `gamma`: `z^d` has no
+zero on a chart, so the model has `p`'s roots there, and the statements above
+and below hold with `d` for `l`. The band over `z^d` is a series in `w`, not a
+polynomial: row `t` sums the weights `2^-s a_j gamma^(j-d) C(j-d,t) rho^t` with
+the generalized binomial for `j < d`, and the rows end only by the tail's test,
+with `q_t = rho max(u-d-t-1, d-l+t+1)/(t+2)` and the allowance `2^-m` times a
+lower bound of `bound(l,u,r)` over `gamma-R <= r <= gamma+R` (`least_bound`), or
+at row `4m`, whose tail is taken as proved. Under the two conditions
+`rho (u-l+1) <= 0.52 m` and `rho <= 1/8`, and the rows end before `4m`. With the
+largest terms' exponents about zero the model has about half the degree.
+
+A model so built promises `2^-m` of the band on its chart; a certificate at a
+goal of `b` bits needs about `2^-(b+16)` at its root, and the finisher (below)
+supplies the difference on the input at the cost of the terms it reads. On such
+a ring the rows supply it instead (`divisor_goal_rows`, maintained) where three
+things hold. The band has `goal_rows_min_terms = 2^14` terms or more, the length
+from which the rows cost less than the finisher's binary64 tier (any length for
+a goal above `goal_rows_tier_bits = 84` bits, which that tier does not certify). The omitted terms are below `2^-(b+16)` of the lower
+bound at the ring's inner edge, mid-radius or outer edge, as on a ring whose
+band is the whole polynomial; elsewhere no model of the band supports the goal.
+And at the first row whose tail meets the `2^-m` allowance the ratios `q` of the
+next `m` rows show that `m` more rows bring `T (3/4)^k` within `2^-(b+16)` times
+the lower bound, `k` the tail's order. The rows then go on until it is. Every
+point of the ring is within `0.72 R` of a chart's centre (the centres are at
+most `R/2` apart along the mid-circle, the ring reaches `2R/3` either side), and
+on `|w| <= u` the tail is at most `T u^k`: a root of the ring whose certificate
+needs the model to `2^-(b+16)` has it from a model. The rule only chooses the
+row to stop at; each row's tail is proved as before.
+
 ### Certificates, counts and proposals
 
 `certify_root_model` takes a chart point `w`, `|w| < 1`, and works about `z0`,
@@ -906,6 +969,32 @@ by less than its modulus, so by Rouché `p` has exactly `m` roots inside. `J` is
 goal tries `m = 1`, one simple root; the approximation goal `m = 1..J`, a
 counted cluster for `m > 1`.
 
+For an approximation request, a failed final certificate can retry with
+geometrically increasing Taylor lengths: `J = 3, 7, 15, ...`, capped by
+`deg F` (starting from 16 under an absolute tolerance). This lets the local
+model prove clusters larger than three roots without immediately forming
+its entire jet. The sum of jet-formation work is O(d²) for local degree d;
+the sum of all-order comparisons is O(d²) per tested rectangle.
+The retry shares cached Taylor jets with the short test and overlap retries;
+it forms a longer jet when needed. A successful predicate stops the ladder,
+as does a tail bound that already rules out every higher dominant order. Write that
+bound as `T_(J+1)(R)`. If a lower bound `L_j` for `|f_j|`, `0 <= j <= J`,
+satisfies `L_j r_min^j >= T_(J+1)(R)` on the first valid rectangle, no higher
+term can dominate that lower term. The conclusion persists on smaller
+rectangles: for `R' <= R`, the nonnegative-coefficient remainder formula gives
+`T_(J+1)(R') <= (R'/R)^(J+1) T_(J+1)(R) <= L_j (R')^j`.
+The nonconstant lower bounds are already computed by the short test. For the
+constant, the implementation can use its upper enclosure `U_0` instead: that
+same value stays on every higher-order right-hand side. The full Horner
+recurrence preserves the short Taylor balls bit for bit at the same point,
+model and precision. Thus `U_0 >= T_(J+1)(R)` excludes success of the
+fixed-enclosure predicate, including all smaller rectangles. This latter
+test does not claim mathematical non-dominance after improving precision or
+the model. These exclusions concern higher counts; a longer
+jet can still tighten bounds for orders already tested. Individual-root requests keep
+the short final test. Every accepted count still includes the model error in
+the same original-polynomial Rouché inequality above.
+
 A chart's count (`count_root_model`) is Pellet's test at radius one: if the
 largest coefficient has `inf|F_d| > sum_(j!=d) sup|F_j| + eps`, `eps` the
 uniform error, `p` has exactly `d` roots in the open chart. No certificate uses
@@ -924,7 +1013,12 @@ A candidate's first proof is a guard, the same test under `guard_options`
 the proofs disjoint with stable identities: a new one `identifies` an owner
 (nested, same count), encloses all it meets with at least their counts (a
 cluster), or is refused, changing nothing. Proposals in another candidate's
-count-one region or a published root's guard are dropped. A final certificate
+count-one region or a published root's guard are dropped. Under
+`drop_held_copies` (maintained) a carried candidate that owns nothing and is
+retired so, or whose certificate is nested with a published region of its
+count, is a copy of a root already held and leaves the pool: no later round
+polishes or offers it, and deflated discovery does not count it. A candidate
+only proposes, so this cannot change what is proved. A final certificate
 meeting a published one is withheld: published regions are disjoint, each holds
 exactly its count, and the cover is complete when the counts and `v` sum to the
 degree. Once owned singletons count `n` (`discovered`) every root is owned;
@@ -932,16 +1026,62 @@ unowned candidates are dropped. For real input a nonreal certificate also proves
 its conjugate; charts below the axis are skipped.
 
 A round of `PiecewiseRootState` streams the models at the current model bits
-(from `piecewise_initial_model_bits`, 16) and precision (from
-`piecewise_start_precision`, `max(128, 2 model bits + b + 64)`). At a batch
+(from `piecewise_initial_model_bits`, 16) and precision
+(`piecewise_rung_precision`: the ladder's `max(128, 2 model bits + b + 64)`,
+and on the first rung, where it is fewer bits, the fewest whole 64-bit words
+that hold `2 model bits + b + 40`). At a batch
 boundary the source finisher (`begin_finishing`, `advance_finisher`) may spend
 the suspended batch's construction work refining owned singletons on the input
 `P = z^v p` itself: a Newton step kept in the owner's region, then the same test
 on `P(x+Rw) = P(x) + R P'(x) w + E` at the new point `x`, `R = |x| 2^(4-b)`,
 `|E| <= (R^2/2) sum_(j>=2) j(j-1)|A_j|(|x|+R)^(j-2)`, `A_j` the coefficients of
-`P`; the proof must identify its owner. At a round's end deflated discovery
+`P`; the proof must identify its owner. The first root so certified at a
+precision gives the work a root; a later cohort runs where that work, taken
+for each of its owners, is within what it may spend, and not otherwise.
+
+Under `finisher_binary64` (maintained) a cohort has two passes. In the first,
+each owner's candidate tries the compensated tier of "The certificate attempt"
+on `P`, the first evaluations of a group of owners made together
+(`look_ahead_binary64`); its square is admitted as the ball test's is, and an
+owner the tier gave nothing for is not asked again while its candidate stays
+where it was. The tier declines for a goal of 106 bits or more, for a root that
+binary64 conditions too badly, and for coefficients that it cannot hold at one
+scale (it scales them all by the largest, and needs the leading one nonzero in
+binary64 there). In the second pass the Newton step and the ball test run as
+described, on the owners the tier left and under the same rule: all of them
+where the work a root, taken for each, is within what the cohort may still
+spend, else none (before any root is so certified, the work of the two
+evaluations a certificate needs at least stands for it). The tier is asked once
+more where that Newton step has moved a candidate. Until the tier has answered
+at a precision there is one pass, the cohort described first.
+
+For such coefficients `finisher_windows` (maintained) asks the same tier on a
+window of terms (`FinisherWindows`). For radii `r_1 <= |z| <= r_2` (a cell, a
+dyadic piece of the scale of `log2 r` that holds the candidate away from its
+ends), a dyadic `rho` near its middle and exponents `l..u`,
+`P(z)/z^l = q(z/rho) + E(z)` with `q(w) = sum_(k<=u-l) A_(l+k) rho^k w^k` and
+`|E(z)| <= eps = sum_(j<l) |A_j| r_1^(j-l) + sum_(j>u) |A_j| r_2^(j-l)` on the
+cell, `eps` from the envelope's `bound`. The tier is built on the balls
+`A_(l+k) rho^k` with `eps` added to its value's error: Rouché's inequality on
+its circles then holds for `f(w) = q(w) + E(rho w)`, which is
+`P(rho w)/(rho w)^l`, wherever `|E| <= eps` on them. The disk that holds both
+circles is checked to lie in `r_1/rho <= |w| <= r_2/rho`; the box times `rho`,
+published again and checked to stay inside the image of the larger circle,
+holds exactly one root of `P`. The window is the terms within 104 bits and the
+bits of the degree of the largest at some radius of the cell; the cell is as
+wide as keeps its ends within 128 bits of each other in size across it. A pass
+costs the window's terms, not the degree's.
+
+Under `finisher_round_end` (maintained) one more cohort forms when a round's
+models are done: the owners its last batch made, those the boundaries' cohorts
+could not afford, and, since this cohort does not wait for the round's first
+certificate, every owner of a round that isolates and certifies none. It may
+spend the construction work the round counted. At a round's end deflated discovery
 (`seed_missing_roots`) may seed missing roots by Aberth's correction against the
-owned roots (Newton's step on `p` divided by them); then come a recovery (every
+owned roots (Newton's step on `p` divided by them), within the round's counted
+work, or under `deflation_early_share` (maintained) an eighth of it where the
+round still owned new roots and the search runs only because every owned root
+is at the goal; then come a recovery (every
 chart proposes again), a round more while candidates improve, or the next rung:
 the precision doubles if more certificates failed on rounding than on the
 model's error, else the model bits double and the precision follows, up to the
@@ -985,8 +1125,12 @@ exact square-free factors, each `q_j(z^(k_j))` to a multiplicity `mu_j`. A
 proved part of degree 3 or more with `k = 1`, or an unavailable preparation
 (where a repeated root can only be a cluster), goes whole to one state, after
 "The certificate attempt" (`machine_newton_cover`) where the selector asks.
-Otherwise each factor of degree 3 or more gets a state, smaller ones the outward
-closed forms. Only a complete cover of `q_j` is lifted (`lift_power_cover`),
+Otherwise each factor of degree 3 or more gets a state, after the same attempt
+on that factor where the selector asks, and smaller ones the outward closed
+forms. Where Auto's dispatch chose the factors' routes one by one ("An input
+that is not proved square-free"), a factor that it sends to the secular method
+is solved by that method instead, and a factor that it sends to piecewise uses
+its own estimate, attempt and small-factor finisher. Only a complete cover of `q_j` is lifted (`lift_power_cover`),
 each region, off 0, to its `k_j` branch images in squares of half-side four
 times their larger radius; counts and proved multiplicities are multiplied by
 `mu_j`. A lifted region holds at least its count and a complete factor's counts

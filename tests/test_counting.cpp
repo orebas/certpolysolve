@@ -532,6 +532,50 @@ void off_axis_real_shift() {
               << " counts with the rotated retry checked\n";
 }
 
+// A count resumed one operation at a time meters exactly what it admitted, the rotated retry's rotation included
+// (the code review's N5.7: its degree + 1 products were admitted and not charged). The fixtures of the rotated
+// retry's test; each is counted under an allowance that covers only the next operation.
+void rotation_is_charged() {
+    std::mt19937 generator(20261202);
+    int retried = 0;
+    for (int sample = 0; sample < 2000 && retried < 20; ++sample) {
+        std::vector<Complex> roots;
+        const int degree = 4 + static_cast<int>(generator() % 21);
+        for (int j = 0; j < degree; ++j)
+            roots.emplace_back(Rational(static_cast<int>(generator() % 49) - 24) / 8,
+                               Rational(static_cast<int>(generator() % 49) - 24) / 8);
+        // A centre off both axes (the retry needs one), and radii about the roots' scale.
+        Complex c{Rational(1 + static_cast<int>(generator() % 8)) / 4, Rational(1 + static_cast<int>(generator() % 8)) / 4};
+        if (generator() % 2) c.real = -c.real;
+        if (generator() % 2) c.imag = -c.imag;
+        const int exponent = static_cast<int>(generator() % 5) - 2;
+        detail::ComplexPolynomial p;
+        set_from_roots(p.value(), roots);
+        detail::ComplexBall center;
+        set(center.value(), c);
+        detail::Float radius;
+        arf_set_ui_2exp_si(radius.value(), 1, exponent);
+        for (slong precision : {8, 12, 16, 24}) {
+            certpolysolve::detail::SearchStatistics statistics{};
+            detail::CountContext bounded(statistics);
+            bounded.real_shift = true;
+            bounded.allowance = 0;
+            double admitted = 0;
+            auto result = detail::pellet_count(p.value(), center.value(), radius.value(), precision, 6, -1, &bounded);
+            for (int round = 0; result.suspended && round < 64; ++round) {
+                admitted += bounded.pending;
+                bounded.allowance = bounded.metered + bounded.pending;
+                result = detail::pellet_count(p.value(), center.value(), radius.value(), precision, 6, -1, &bounded);
+            }
+            require(!result.suspended, "a count resumed one operation at a time did not end");
+            require(bounded.metered == admitted, "a count metered other work than it admitted");
+            retried += statistics.taylor_shifts >= 2;
+        }
+    }
+    require(retried >= 20, "the fixtures ran the rotated retry too rarely");
+    std::cout << retried << " counts with the rotated retry metered as admitted\n";
+}
+
 void untrusted_hints() {
     detail::ComplexPolynomial p;
     set_from_roots(p.value(), {{-2}, {2}});
@@ -677,6 +721,7 @@ int main() {
         rectangle_sandwich();
         randomized_known_counts();
         off_axis_real_shift();
+        rotation_is_charged();
         untrusted_hints();
         coverage_quality();
         recovery_precision_handoff();

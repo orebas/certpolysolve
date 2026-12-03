@@ -8,7 +8,8 @@
 // none where one term dominates (no root lies there); estimate_on_envelope counts the walk's models and work, each
 // ring's sector count in binary64 where that provably equals the 96-bit count (ring_sectors_binary64). A ring
 // of mid-radius gamma has S charts of radius R = 3/4 of its width, centred at gamma times the S-th roots of unity
-// (angular_grid), S the least power of two >= 4 pi gamma / R. Geometry is planned in binary64, bounds in outward
+// (angular_grid), S the least power of two >= 4 pi gamma / R, or half that on a ring that takes another divisor under
+// divisor_half_charts (model_stream). Geometry is planned in binary64, bounds in outward
 // balls. model_stream, a coroutine (ModelTask) yielding after each unit of work, builds in batches the charts its
 // interest predicate accepts: row t of a batch is one length-S DFT (ModelTransform; axis_only: two sums) of the
 // weights 2^-s a_(l+j) gamma^j C(j, t) rho^t, rho = R / gamma, summed by (j - t) mod S, 2^s bounding the band at
@@ -18,6 +19,39 @@
 // first omitted row once it falls below 2^-m times the band at gamma - R, which ends the rows. On a rectangle,
 // root_model_error takes, if smaller, the omitted terms at its radii (local_omitted_band_bound) and the tail T as
 // T r^k where |w| <= r <= 1 on it, k the tail's first order.
+//
+// The divisor (middle_divisor, on in the maintained recipe). The band may be
+// divided by z^d for any d of l..u in place of z^l: z^d has no zero on a chart away from the origin, so the model
+// has the same roots there. With q = d - l the weights are 2^-s a_(l+j) gamma^(j-q) C(j - q, t) rho^t, summed by
+// (j - q - t) mod S: for j < q the exponent is negative, C(j - q, t) = (-1)^t C(q - j + t - 1, t) never vanishes,
+// and the recurrence weight (j - q - t) rho / (t + 1) is the same. Such a model is a series, not a polynomial: its
+// rows end only by the geometric tail, whose ratio is rho max(u - d - t - 1, q + t + 1) / (t + 2) (both signs of
+// the exponent), with the cap 4 m; the omitted terms are bounded as before with d for l (those below the band at
+// gamma - R, those above at gamma + R); and the allowance is 2^-m times a lower bound of the band's envelope bound
+// over the chart's radii (CoefficientEnvelope::least_bound), which for d = l is the bound at gamma - R. d is the
+// middle of the terms within m / 2 bits of the largest at gamma, on rings with 8 R <= gamma and more than m terms
+// (where the rows provably end before the cap: rho (u - l + 1) <= 0.52 m by the ring rule, so the first omitted row
+// at 4 m is below 2^-2m of the band); every other ring keeps d = l and the code below it.
+//
+// The goal's rows (divisor_goal_rows, on in the maintained recipe). A model promises 2^-m of the band on its whole
+// chart; a certificate at a goal of b bits needs about 2^-(b + 16) at its root. The finisher supplies the difference
+// on the input, at the cost of its terms a root; on a ring whose band is (nearly) the whole polynomial that is the
+// degree a root, and the rows can supply it instead. So on a ring that takes another divisor, if the omitted terms'
+// bound at the ring's inner edge, mid-radius or outer edge is below 2^-(b + 16) of the band's least bound (else no
+// model of this band supports the goal anywhere on the ring, and nothing is added), the rows do not end at the
+// first whose proved tail T is below the allowance: they go on until T (3/4)^(t + 1) <= 2^-(b + 16) of the least
+// bound, t + 1 the tail's first order; and only where, at that first row, the ratios of the m rows after it show
+// that m more rows reach it (a goal far beyond the rung's allowance gets no row: a later rung takes it). On
+// |w| <= r the tail is at most T r^(t + 1) (root_model_error), and every point of the ring lies within 3/4 R of a
+// chart's centre: the centres are at most R / 2 apart along the mid-circle (S >= 4 pi gamma / R), the ring reaches
+// 2 R / 3 either side of it, and 8 R <= gamma, so a point at radius r and angle theta from the nearest centre is at
+// distance at most sqrt((r - gamma)^2 + r gamma theta^2) <= sqrt(4/9 + (13/12)/16) R < 0.72 R. Under
+// divisor_half_charts the centres are up to R apart and the same bound is sqrt(4/9 + (13/12)/4) R < 0.85 R: the rule
+// keeps 3/4, as measured (24 November 2026), and a root beyond 3/4 R of every centre may go to the finisher. The rule
+// is a stopping rule only: each row's tail is proved as before, the cap's row takes its tail whatever the rule says,
+// and the 2^-m allowance still holds at the row the rule ends at.
+// The rule acts on bands of goal_rows_min_terms terms or more, where the rows cost less than the tier they spare
+// (the reason and the measurement are at the constant).
 //
 // State: PiecewiseModelCursor::Impl copies p and the config (model_storage_bytes capped per advance by temporary_bytes)
 // and owns the coroutine, whose frame holds a ring's grid, transform, scratch and a batch that model() views until the
@@ -93,7 +127,8 @@ using Envelope = CoefficientEnvelope;
 struct Ring {
     slong lower, upper;
     RealBall gamma, radius, inner, outer, proposal_radius;
-    size_t sectors;
+    size_t sectors = 0;
+    uint64_t nominal_local_work = 0;
 };
 std::unique_ptr<RootVector> angular_grid(Ring &ring, slong precision,
     const PiecewiseRootConfig &config) {
@@ -174,6 +209,20 @@ RingShape ring_shape(double start, double next) {
     s.sectors = std::ceil(4 * std::numbers::pi * arf_get_d(arb_midref(ratio.value()), ARF_RND_CEIL));
     return s;
 }
+size_t sector_count(double required) {
+    constexpr auto maximum = std::bit_floor(static_cast<size_t>(PTRDIFF_MAX) / sizeof(acb_struct));
+    if (!std::isfinite(required) || required > static_cast<double>(maximum)) return 0;
+    return std::bit_ceil(static_cast<size_t>(std::max(1.0, required)));
+}
+size_t planned_sectors(double start, double next) {
+    const auto estimated = ring_sectors_binary64(start, next);
+    return sector_count(estimated ? *estimated : ring_shape(start, next).sectors);
+}
+uint64_t local_moment(size_t sectors, slong delta, slong bits) {
+    const slong cap = resources::precision_product(resources::precision_sum(bits, 16), 4);
+    const auto terms = static_cast<uint64_t>(std::min(delta, cap)) + 1;
+    return resources::multiply(resources::multiply(sectors, terms), terms);
+}
 // Walks the rings from the innermost outward. visit(Ring &&) returns false to
 // stop early. The result is false when the geometry is unavailable.
 //
@@ -187,10 +236,13 @@ RingShape ring_shape(double start, double next) {
 // History: docs/code-history-20261021.md, piecewise_models.cpp 1.
 // With Geometry false (the admission's estimate, which reads a ring's band and sector count only), a ring's edges,
 // gamma and R are left unset, and its sector count is ring_sectors_binary64's wherever that is proved equal.
-template <bool Geometry, class Visit> bool for_each_ring(const Envelope &envelope, slong n, slong bits, Visit &&visit) {
+template <bool Geometry, class Visit>
+bool for_each_ring(const Envelope &envelope, slong n, slong bits, Visit &&visit,
+                   PiecewiseRingPolicy ring_policy) {
     const auto h = envelope.negative_heights(n);
     const auto vertices = envelope.indices();
     const double m = static_cast<double>(bits) + 16;
+    const bool bound_terminal_work = ring_policy == PiecewiseRingPolicy::BoundTerminalWork;
     std::vector<double> low(static_cast<size_t>(n + 1), -std::numeric_limits<double>::infinity());
     std::vector<double> high(static_cast<size_t>(n + 1), std::numeric_limits<double>::infinity());
     for (slong j = 0; j <= n; ++j) {
@@ -236,6 +288,7 @@ template <bool Geometry, class Visit> bool for_each_ring(const Envelope &envelop
     start = std::max(start, inner);
     end = std::min(end, outer);
     slong lower = 0, upper = 0;
+    uint64_t previous_moment = 0;
     while (start < end) {
         while (lower < n && high[static_cast<size_t>(lower)] <= start)
             ++lower;
@@ -254,32 +307,46 @@ template <bool Geometry, class Visit> bool for_each_ring(const Envelope &envelop
             start = after;
             continue;
         }
-        const double next =
-            std::min({end, start + 1.0,
-                      upper > lower ? start + m / static_cast<double>(upper - lower + 1)
-                                    : (upper < n ? low[static_cast<size_t>(upper + 1)] : end)});
+        const double natural = std::min(start + 1.0,
+            upper > lower ? start + m / static_cast<double>(upper - lower + 1)
+                          : (upper < n ? low[static_cast<size_t>(upper + 1)] : end));
+        double next = std::min(end, natural);
         if (!(next > start) || !std::isfinite(next))
             return false;
         Ring ring;
         ring.lower = lower;
         ring.upper = upper;
-        std::optional<double> estimated;
-        if constexpr (!Geometry)
-            estimated = ring_sectors_binary64(start, next);
-        double sectors;
-        if (estimated) {
-            sectors = *estimated;
+        if (bound_terminal_work && end < natural && upper == n && lower < upper) {
+            const size_t clipped = planned_sectors(start, end), full = planned_sectors(start, natural);
+            // A band wider than m terms can halve its grid when the divisor moves. Only move the ring
+            // when even that smaller clipped grid needs more charts than the full regular grid.
+            const size_t divisor = static_cast<double>(upper - lower + 1) > m ? 2 : 1;
+            bool extend = false;
+            if (full && (!clipped || clipped > divisor * full)) {
+                // If the final cut fits in the entire regular walk's moment, keeping it costs at most
+                // twice that regular walk. A saturated cut is ambiguous, so prefer the regular grid.
+                const uint64_t cut = local_moment(clipped, upper - lower, bits);
+                const uint64_t budget = resources::add(previous_moment, local_moment(full, upper - lower, bits));
+                extend = !clipped || cut == resources::unlimited || cut > budget;
+            }
+            if (extend) next = natural;
+            if constexpr (!Geometry) ring.sectors = extend ? full : clipped;
+        }
+        if constexpr (!Geometry) {
+            if (!ring.sectors) ring.sectors = planned_sectors(start, next);
         } else {
             auto shape = ring_shape(start, next);
             ring.inner = std::move(shape.inner);
             ring.outer = std::move(shape.outer);
             ring.gamma = std::move(shape.gamma);
             ring.radius = std::move(shape.radius);
-            sectors = shape.sectors;
+            ring.sectors = sector_count(shape.sectors);
         }
-        if (!std::isfinite(sectors) || sectors > static_cast<double>(std::bit_floor(static_cast<size_t>(PTRDIFF_MAX) / sizeof(acb_struct))))
-            return false;
-        ring.sectors = std::bit_ceil(static_cast<size_t>(std::max(1.0, sectors)));
+        if (!ring.sectors) return false;
+        if (!Geometry || bound_terminal_work) {
+            ring.nominal_local_work = local_moment(ring.sectors, upper - lower, bits);
+            if (bound_terminal_work) previous_moment = resources::add(previous_moment, ring.nominal_local_work);
+        }
         if (!visit(std::move(ring)))
             return true;
         start = next;
@@ -287,12 +354,12 @@ template <bool Geometry, class Visit> bool for_each_ring(const Envelope &envelop
     return true;
 }
 // Every ring, or none when the geometry is unavailable.
-std::vector<Ring> rings(const Envelope &envelope, slong n, slong bits) {
+std::vector<Ring> rings(const Envelope &envelope, slong n, slong bits, PiecewiseRingPolicy ring_policy) {
     std::vector<Ring> result;
     if (!for_each_ring<true>(envelope, n, bits, [&](Ring &&ring) {
             result.push_back(std::move(ring));
             return true;
-        }))
+        }, ring_policy))
         result.clear();
     return result;
 }
@@ -303,7 +370,8 @@ namespace {
 // polynomial and the terms.
 PiecewiseModelEstimate estimate_on_envelope(const Envelope &envelope, slong n, slong bits,
                                             std::optional<uint64_t> maximum_envelope_bend,
-                                            const std::function<bool(uint64_t)> &beyond);
+                                            const std::function<bool(uint64_t)> &beyond,
+                                            PiecewiseRingPolicy ring_policy);
 } // namespace
 
 double ring_sectors(double start, double next) { return ring_shape(start, next).sectors; }
@@ -331,32 +399,40 @@ std::optional<double> ring_sectors_binary64(double start, double next) {
     return std::ceil(x);
 }
 
+PiecewiseModelEstimate estimate_piecewise_rung(const CoefficientEnvelope &envelope, slong bits,
+                                               const std::function<bool(uint64_t)> &beyond,
+                                               PiecewiseRingPolicy ring_policy) {
+    return estimate_on_envelope(envelope, envelope.degree(), bits, std::nullopt, beyond, ring_policy);
+}
+
 PiecewiseModelEstimate estimate_piecewise_models(const acb_poly_t p, slong bits,
                                                 std::optional<uint64_t> maximum_envelope_bend,
-                                                const std::function<bool(uint64_t)> &beyond) {
+                                                const std::function<bool(uint64_t)> &beyond,
+                                                PiecewiseRingPolicy ring_policy) {
     const slong n = acb_poly_degree(p);
     if (n < 1 || bits < 2 || static_cast<uint64_t>(bits) > resources::precision_max ||
         acb_contains_zero(p->coeffs) || acb_contains_zero(p->coeffs + n))
         return {};
-    return estimate_on_envelope(Envelope(p), n, bits, maximum_envelope_bend, beyond);
+    return estimate_on_envelope(Envelope(p), n, bits, maximum_envelope_bend, beyond, ring_policy);
 }
 
 PiecewiseModelEstimate estimate_piecewise_models(std::span<const std::pair<slong, ComplexBall>> terms, slong bits,
                                                 std::optional<uint64_t> maximum_envelope_bend,
-                                                const std::function<bool(uint64_t)> &beyond) {
+                                                const std::function<bool(uint64_t)> &beyond, PiecewiseRingPolicy ring_policy) {
     if (terms.empty()) return {};
     const slong n = terms.back().first;
     if (n < 1 || bits < 2 || static_cast<uint64_t>(bits) > resources::precision_max ||
         terms.front().first != 0 || acb_contains_zero(terms.front().second.value()) ||
         acb_contains_zero(terms.back().second.value()))
         return {};
-    return estimate_on_envelope(Envelope(terms), n, bits, maximum_envelope_bend, beyond);
+    return estimate_on_envelope(Envelope(terms), n, bits, maximum_envelope_bend, beyond, ring_policy);
 }
 
 namespace {
 PiecewiseModelEstimate estimate_on_envelope(const Envelope &envelope, slong n, slong bits,
                                             std::optional<uint64_t> maximum_envelope_bend,
-                                            const std::function<bool(uint64_t)> &beyond) {
+                                            const std::function<bool(uint64_t)> &beyond,
+                                            PiecewiseRingPolicy ring_policy) {
     PiecewiseModelEstimate result;
     const auto bend = envelope.bend();
     result.envelope_bend = static_cast<double>(bend.excess) / static_cast<double>(bend.span);
@@ -390,7 +466,7 @@ PiecewiseModelEstimate estimate_on_envelope(const Envelope &envelope, slong n, s
         result.construction_work = resources::add(
             result.construction_work,
             resources::multiply(terms, resources::add(resources::nonnegative(delta + 1), resources::multiply(sectors, levels))));
-        result.local_work = resources::add(result.local_work, resources::multiply(resources::multiply(sectors, terms), terms));
+        result.local_work = resources::add(result.local_work, ring.nominal_local_work);
         // The work only grows from here, so a caller whose decision is settled
         // once it passes a bound need not see the rest.
         if (beyond && beyond(resources::add(result.construction_work, result.local_work))) {
@@ -398,7 +474,7 @@ PiecewiseModelEstimate estimate_on_envelope(const Envelope &envelope, slong n, s
             return false;
         }
         return true;
-    });
+    }, ring_policy);
     if (overflow)
         return {};
     if (!walked) {
@@ -509,10 +585,25 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
     const Envelope &envelope = *built;
     const auto shared_envelope = config.local_band_error ? std::make_shared<const Envelope>(envelope) : nullptr;
     std::vector<Ring> domains;
-    { StageTimer timer(stats.setup_ns); domains = rings(envelope, n, bits); }
+    { StageTimer timer(stats.setup_ns); domains = rings(envelope, n, bits, config.ring_policy); }
     co_yield {PiecewiseModelStep::Work};
     for (auto ring : domains) {
-        const slong delta = ring.upper - ring.lower, L = std::min(delta, resources::precision_product(resources::precision_sum(bits, 16), 4));
+        const slong delta = ring.upper - ring.lower;
+        const slong margin = resources::precision_sum(bits, 16), row_cap = resources::precision_product(margin, 4);
+        // The divisor's index less the band's lowest (the header, "The divisor"): zero unless the switch is on and
+        // the ring is one where the rows of another divisor provably end before the cap.
+        slong q = 0;
+        if (config.middle_divisor && config.adaptive_taylor && delta + 1 > margin) {
+            RealBall eight;
+            arb_mul_2exp_si(eight.value(), ring.radius.value(), 3);
+            if (arb_le(eight.value(), ring.gamma.value()))
+                q = envelope.middle_of_largest(ring.lower, ring.upper, ring.gamma.value(), margin / 2) - ring.lower;
+        }
+        const slong divisor = ring.lower + q;
+        // divisor_half_charts: half the charts on a ring that takes another divisor (PiecewiseRootConfig). Such a ring
+        // is thin, so it has at least 128 at the full density; angular_grid below proves the half's coverage.
+        if (q && config.divisor_half_charts && ring.sectors >= 4) ring.sectors /= 2;
+        const slong L = q ? row_cap : std::min(delta, row_cap);
         const size_t bytes = sizeof(acb_struct) +
             4 * static_cast<size_t>(resources::precision_sum(precision, FLINT_BITS - 1) / FLINT_BITS) * sizeof(ulong);
         // Check sizes before allocating even the root-of-unity grid. Include
@@ -537,12 +628,14 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
             roots=angular_grid(ring,precision,config);
             stats.work.grid += static_cast<double>(ring.sectors) * operation_weight(precision);
         }
-        const size_t capacity = std::min(ring.sectors,
-            (config.model_storage_bytes - static_cast<size_t>(scratch_estimate)) / per_model);
+        const size_t capacity = static_cast<size_t>(std::min<uint64_t>(ring.sectors,
+            (config.model_storage_bytes - scratch_estimate) / per_model));
         const slong count = static_cast<slong>(ring.sectors);
         RootVector weights(delta + 1), groups(count), values(count);
         std::unique_ptr<ModelTransform> transform;
         RealBall rho, power, norm, lower_radius, upper_radius, outer, error, tail, part, band_error, tail_allowance;
+        RealBall goal_allowance; // the goal's rows: 2^-(goal bits + 16) of the band's least bound
+        bool goal_rows = false;  // whether this ring's rows go on toward it
         slong scale;
         {
             StageTimer timer(stats.construction_ns);
@@ -554,17 +647,21 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
             }
             OptionalStageTimer detail(stats.coefficient_preparation_ns, config.detailed_accounting);
             arb_div(rho.value(), ring.radius.value(), ring.gamma.value(), precision);
-            envelope.bound(norm.value(), ring.lower, ring.upper, ring.gamma.value(), ring.lower, 0);
+            envelope.bound(norm.value(), ring.lower, ring.upper, ring.gamma.value(), divisor, 0);
             Float magnitude;
             arb_get_ubound_arf(magnitude.value(), norm.value(), 64);
             scale = arf_abs_bound_lt_2exp_si(magnitude.value());
             arb_sub(lower_radius.value(), ring.gamma.value(), ring.radius.value(), precision);
             arb_add(upper_radius.value(), ring.gamma.value(), ring.radius.value(), precision);
-            envelope.bound(error.value(), 0, ring.lower - 1, lower_radius.value(), ring.lower, scale);
-            envelope.bound(part.value(), ring.upper + 1, n, upper_radius.value(), ring.lower, scale);
+            envelope.bound(error.value(), 0, ring.lower - 1, lower_radius.value(), divisor, scale);
+            envelope.bound(part.value(), ring.upper + 1, n, upper_radius.value(), divisor, scale);
             arb_add(error.value(), error.value(), part.value(), precision);
             band_error = error;
-            if (L < delta) {
+            if (q) {
+                // A series: no error is known until a row proves the geometric tail (the rows below).
+                arb_pos_inf(tail.value());
+                arb_pos_inf(error.value());
+            } else if (L < delta) {
                 arb_mul_2exp_si(outer.value(), ring.radius.value(), 1);
                 arb_add(outer.value(), outer.value(), ring.gamma.value(), precision);
                 envelope.bound(tail.value(), ring.lower, ring.upper, outer.value(), ring.lower, scale);
@@ -573,7 +670,25 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
             }
             tail_allowance = tail;
             if (config.adaptive_taylor) {
-                envelope.bound(tail_allowance.value(), ring.lower, ring.upper, lower_radius.value(), ring.lower, scale);
+                if (q)
+                    envelope.least_bound(tail_allowance.value(), ring.lower, ring.upper, lower_radius.value(),
+                                         upper_radius.value(), divisor, scale);
+                else
+                    envelope.bound(tail_allowance.value(), ring.lower, ring.upper, lower_radius.value(), ring.lower, scale);
+                if (q && config.divisor_goal_rows && config.model_goal_bits && delta + 1 >= config.goal_rows_min_terms) {
+                    // The goal's rows (the header): 2^-(goal + 16) of the band's least bound, and whether the
+                    // omitted terms are below it somewhere on the ring.
+                    const uint64_t shift = std::min<uint64_t>(resources::add(config.model_goal_bits, 16),
+                                                              static_cast<uint64_t>(resources::precision_max));
+                    arb_mul_2exp_si(goal_allowance.value(), tail_allowance.value(), -static_cast<slong>(shift));
+                    RealBall omitted, above;
+                    for (const RealBall *radius : {&ring.inner, &ring.gamma, &ring.outer}) {
+                        envelope.bound(omitted.value(), 0, ring.lower - 1, radius->value(), divisor, scale);
+                        envelope.bound(above.value(), ring.upper + 1, n, radius->value(), divisor, scale);
+                        arb_add(omitted.value(), omitted.value(), above.value(), precision);
+                        goal_rows = goal_rows || arb_le(omitted.value(), goal_allowance.value());
+                    }
+                }
                 arb_mul_2exp_si(tail_allowance.value(), tail_allowance.value(),
                                -resources::precision_sum(bits, 16));
             }
@@ -607,6 +722,7 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                         model.error_envelope = shared_envelope;
                         model.lower_index = ring.lower;
                         model.upper_index = ring.upper;
+                        model.divisor_shift = q;
                         model.scale = scale;
                         // FLINT otherwise doubles capacity as Taylor rows are
                         // appended, exceeding the matrix storage estimate.
@@ -621,6 +737,12 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                     OptionalStageTimer detail(stats.coefficient_preparation_ns, config.detailed_accounting);
                     arb_one(power.value());
                     arb_mul_2exp_si(power.value(), power.value(), -scale);
+                    if (q) { // weights[j] is the term of exponent j - q: start at gamma^-q
+                        RealBall inverse;
+                        arb_inv(inverse.value(), ring.gamma.value(), precision);
+                        arb_pow_ui(inverse.value(), inverse.value(), static_cast<ulong>(q), precision);
+                        arb_mul(power.value(), power.value(), inverse.value(), precision);
+                    }
                     for (slong j = 0; j <= delta; ++j) {
                         acb_mul_arb(weights[j], p->coeffs + ring.lower + j, power.value(), precision);
                         arb_mul(power.value(), power.value(), ring.gamma.value(), precision);
@@ -641,8 +763,13 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                 // The rows t = 0..L in counted work: sum_t (4 (delta - t) + 1)
                 // recurrence terms and one transform each.
                 const double rows = static_cast<double>(L) + 1;
-                const double recurrence_terms =
+                double recurrence_terms =
                     rows * (4 * static_cast<double>(delta) + 1) - 2 * static_cast<double>(L) * rows;
+                if (q) { // the q terms below the divisor stay; one above it ends at its own row
+                    recurrence_terms = 0;
+                    for (slong t = 0; t <= L; ++t)
+                        recurrence_terms += 4 * static_cast<double>(q + std::max<slong>(0, delta - q - t + 1) - 1) + 1;
+                }
                 const double points = static_cast<double>(ring.sectors);
                 const double levels = static_cast<double>(std::bit_width(ring.sectors) - 1);
                 const auto &f = piecewise_work_factors;
@@ -662,6 +789,8 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                     return sector == 0 || static_cast<slong>(sector) == count / 2;
                 });
             slong last_row = L;
+            slong allowance_row = -1;    // the goal's rows: the first row whose tail met the 2^-m allowance
+            bool goal_reachable = true; // and whether the goal's allowance is within `margin` rows of it
             std::vector<Magnitude> row_magnitudes; // a split row's term magnitudes, one a j (below)
             for (slong t = 0; t <= L; ++t) {
                 const uint64_t fft_before = stats.fft_execution_ns;
@@ -673,12 +802,16 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                     RealBall ratio, denominator, proved_tail;
                     Magnitude first_omitted, term;
                     bool geometric = false;
-                    if (config.adaptive_taylor && t < L) {
+                    if (config.adaptive_taylor && (t < L || q)) {
                         // After this row, weights[j] encloses Taylor term t+1.
                         // Every subsequent term ratio is at most
                         // rho * (delta-t-1)/(t+2), and decreases. Here rho is
-                        // already the chart radius divided by gamma.
-                        arb_mul_si(ratio.value(), rho.value(), delta - t - 1, precision);
+                        // already the chart radius divided by gamma. About another divisor (q > 0) a term of
+                        // exponent e has ratio rho |e - t'| / (t' + 1) from row t' to the next: at most
+                        // rho (u - d - t') / (t' + 1) for e >= t' and rho (q + t') / (t' + 1) for e < 0, both
+                        // decreasing in t'; and the cap's row asks too, since a series has no last row.
+                        arb_mul_si(ratio.value(), rho.value(), q ? std::max(delta - q - t - 1, q + t + 1) : delta - t - 1,
+                                   precision);
                         arb_div_si(ratio.value(), ratio.value(), t + 2, precision);
                         arb_one(denominator.value());
                         arb_sub(denominator.value(), denominator.value(), ratio.value(), precision);
@@ -690,7 +823,63 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                     // scaling. History: docs/code-history-20261021.md, piecewise_models.cpp 2.
                     RealBall row_step, factor;
                     arb_div_si(row_step.value(), rho.value(), t + 1, precision);
-                    if (parallel_width() < 2 || delta - t + 1 < row_split_min_terms || count < 2) {
+                    if (q && (parallel_width() < 2 || q + std::max<slong>(0, delta - q - t + 1) < row_split_min_terms ||
+                              count < 2)) {
+                        // The two-sided row, serially (one worker, or fewer terms than the split takes): weights[j]
+                        // has exponent j - q, present for j < q at every row and for j >= q + t; in increasing j, as
+                        // the one-sided row adds its terms.
+                        for (slong j = 0; j <= delta; j = (j + 1 == q ? q + t : j + 1)) {
+                            const slong e = j - q - t; // the exponent less the row: zero only for the term that ends
+                            const slong group = e >= 0 ? e % count : (count - (-e) % count) % count;
+                            acb_add(groups[group], groups[group], weights[j], precision);
+                            if (e) {
+                                arb_mul_si(factor.value(), row_step.value(), e, precision);
+                                acb_mul_arb(weights[j], weights[j], factor.value(), precision);
+                                if (geometric) {
+                                    acb_get_mag(term.value(), weights[j]);
+                                    mag_add(first_omitted.value(), first_omitted.value(), term.value());
+                                }
+                            }
+                        }
+                    } else if (q) {
+                        // The two-sided row split as the one-sided one below. Class c holds the terms with
+                        // j - q - t = c mod S: those below the divisor (j < q), then those from j = q + t, each in
+                        // increasing j, so groups[c] receives its weights as the serial loop above adds them. A term's
+                        // magnitude goes to its own slot, and the tail sum adds them after the join in that loop's
+                        // order (j < q, then j > q + t; the slots between hold an earlier row's): the same bits at
+                        // every worker count. Copies are captured, for the reason given below.
+                        if (groups.size() < count || weights.size() <= delta)
+                            throw std::logic_error("model_stream: a Taylor row's split outgrows its vectors");
+                        if (geometric) row_magnitudes.resize(static_cast<size_t>(delta) + 1);
+                        const auto classes = static_cast<size_t>(count);
+                        const size_t blocks = std::min(classes, row_split_blocks);
+                        parallel_for(SplitSite::TaylorRow, blocks,
+                                     [group = groups.data(), weight = weights.data(), step_source = row_step.value(),
+                                      magnitude = row_magnitudes.data(), t, q, delta, count, precision, geometric,
+                                      classes, blocks](size_t b) {
+                            RealBall step;
+                            for (size_t c = b * classes / blocks; c < (b + 1) * classes / blocks; ++c) {
+                                const auto add = [&](slong j) {
+                                    acb_add(group + c, group + c, weight + j, precision);
+                                    const slong e = j - q - t;
+                                    if (!e) return;
+                                    arb_mul_si(step.value(), step_source, e, precision);
+                                    acb_mul_arb(weight + j, weight + j, step.value(), precision);
+                                    if (geometric) acb_get_mag(magnitude[static_cast<size_t>(j)].value(), weight + j);
+                                };
+                                for (slong j = (static_cast<slong>(c) + q + t) % count; j < q; j += count) add(j);
+                                for (slong j = q + t + static_cast<slong>(c); j <= delta; j += count) add(j);
+                            }
+                        });
+                        if (geometric) {
+                            for (slong j = 0; j < q; ++j)
+                                mag_add(first_omitted.value(), first_omitted.value(),
+                                        row_magnitudes[static_cast<size_t>(j)].value());
+                            for (slong j = q + t + 1; j <= delta; ++j)
+                                mag_add(first_omitted.value(), first_omitted.value(),
+                                        row_magnitudes[static_cast<size_t>(j)].value());
+                        }
+                    } else if (parallel_width() < 2 || delta - t + 1 < row_split_min_terms || count < 2) {
                         for (slong j = t; j <= delta; ++j) {
                             acb_add(groups[(j - t) % count], groups[(j - t) % count], weights[j], precision);
                             if (j > t) {
@@ -744,7 +933,38 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                         arb_get_ubound_arf(bound.value(), proved_tail.value(), precision);
                         arb_set_arf(proved_tail.value(), bound.value());
                         tail_proved = arb_le(proved_tail.value(), tail_allowance.value());
-                        if (tail_proved) {
+                        if (tail_proved && goal_rows && goal_reachable) {
+                            // The goal's rows: on, until the tail at 3/4 of the radius is within the goal's
+                            // allowance.
+                            RealBall reach, three_quarters;
+                            arb_set_ui(three_quarters.value(), 3);
+                            arb_mul_2exp_si(three_quarters.value(), three_quarters.value(), -2);
+                            arb_pow_ui(reach.value(), three_quarters.value(), static_cast<ulong>(t + 1), precision);
+                            arb_mul(reach.value(), reach.value(), proved_tail.value(), precision);
+                            bool met = arb_le(reach.value(), goal_allowance.value());
+                            if (allowance_row < 0 && !met) {
+                                // At the first row that met the model's own allowance: are `margin` more rows
+                                // enough? Row t' to the next multiplies the terms' sizes by at most the ratio at
+                                // t', which only falls, so the proved tail after k more rows is at most this one
+                                // times the ratios' product, and at 3/4 of the radius (3/4)^k times that. A goal
+                                // that this bound does not reach gets no further row: the model is today's, and a
+                                // later rung, whose allowance is nearer the goal, takes it.
+                                goal_reachable = false;
+                                RealBall later;
+                                for (slong k = 0; k < margin && !goal_reachable; ++k) {
+                                    arb_mul_si(later.value(), rho.value(), std::max(delta - q - (t + k) - 1, q + (t + k) + 1), precision);
+                                    arb_div_si(later.value(), later.value(), t + k + 2, precision);
+                                    arb_mul(later.value(), later.value(), three_quarters.value(), precision);
+                                    arb_mul(reach.value(), reach.value(), later.value(), precision);
+                                    goal_reachable = arb_le(reach.value(), goal_allowance.value());
+                                }
+                            }
+                            if (allowance_row < 0) allowance_row = t;
+                            // The limit is the look-ahead's own: never reached by a goal it found within reach.
+                            tail_proved = met || !goal_reachable || t - allowance_row >= margin;
+                        }
+                        // A series' last row (the cap) takes its geometric tail whatever the allowance.
+                        if (tail_proved || (q && t == L)) {
                             last_row = t;
                             for (auto &model : models) {
                                 model.taylor_model_error = proved_tail;
@@ -793,7 +1013,8 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                     stats.construction_units = resources::add(stats.construction_units, row_units);
                     // One addition per term and three scalings per term after the first: the charge the ledger's
                     // decisions were qualified with (a term now takes one scaling and a small product).
-                    stats.work.recurrence += (4 * static_cast<double>(delta - t) + 1) * operation_weight(precision);
+                    stats.work.recurrence += (4 * static_cast<double>(q ? q + std::max<slong>(0, delta - q - t + 1) - 1
+                                                                        : delta - t) + 1) * operation_weight(precision);
                 }
                 if (config.observe_transform || config.capture_transform) {
                     StageTimer diagnostic(stats.diagnostic_ns);
@@ -817,6 +1038,9 @@ ModelTask model_stream(const acb_poly_t p, slong bits, slong precision,
                 if (tail_proved) break;
             }
             stats.models += models.size();
+            if (q) stats.divisor_models += models.size();
+            if (goal_rows && goal_reachable && last_row > allowance_row && allowance_row >= 0)
+                stats.goal_row_models += models.size();
             stats.coefficients += models.size() * static_cast<size_t>(last_row + 1);
             stats.maximum_degree = std::max(stats.maximum_degree, static_cast<uint64_t>(last_row));
             for (const auto &model : models) co_yield {PiecewiseModelStep::Model, &model};

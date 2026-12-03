@@ -7,14 +7,17 @@
 // host's locale cannot change the decimal point (MPFR's printf takes it from localeconv()); an exponent beyond MPFR's
 // range, or a bit count or exponent that a 32-bit long cannot hold (mpfr_precision, mpfr_exponent), throws
 // std::out_of_range. dyadic_rational's m/2^-e is in lowest terms
-// because m is odd. number_text writes a binary Number with an integer significand as "p/q" or "p" while |e| <= 64
-// (readable_exponent_bits, m odd) and as "m@e" beyond (dyadic_readable), one with exponent 0 as its significand, and
-// any other as its expanded rational (Number::rational_with_budget): each text parses back to the same value.
+// because m is odd. dyadic_rational and exact_sum_fits refuse (std::out_of_range) an exact value of more bits than an
+// integer can hold (resources::representable_integer_bits). number_text writes a binary Number with an integer
+// significand as "p/q" or "p" while |e| <= 64 (readable_exponent_bits, m odd) and as "m@e" beyond (dyadic_readable),
+// one with exponent 0 as its significand, and any other as its expanded rational (Number::rational_with_budget, which
+// refuses the same bound, std::out_of_range here): each text parses back to the same value.
 //
 // State: none; MpfrFlagsKept leaves MPFR's exception flags, the calling thread's, as dyadic_format found them.
-// Entry points: all five, called only from c_api.cpp: parse_dyadic by the six exact-end calls (cps_dyadic_compare,
+// Entry points: all six, called only from c_api.cpp: parse_dyadic by the six exact-end calls (cps_dyadic_compare,
 // cps_dyadic_to_double, cps_dyadic_format, cps_dyadic_rational, cps_dyadic_midpoint, cps_dyadic_width), dyadic_format and
-// dyadic_rational by their namesakes, dyadic_text by the last two, number_text by cps_polynomial_get_coefficient.
+// dyadic_rational by their namesakes, dyadic_text and exact_sum_fits by the last two, number_text by
+// cps_polynomial_get_coefficient.
 // Not here: parsing a literal (number.cpp). Design notes: docs/api.md (Exact ends; Reading a polynomial).
 #include "numeric/arithmetic/exact_text.hpp"
 #include <flint/arb.h>
@@ -38,10 +41,10 @@ bool integer_text(const char *s) {
         if (*s < '0' || *s > '9') return false;
     return true;
 }
+// FLINT's text, owned until it is copied (a std::bad_alloc from the copy frees it).
 std::string flint_text(char *s) {
-    std::string t(s);
-    flint_free(s);
-    return t;
+    const std::unique_ptr<char, decltype(&flint_free)> owned(s, &flint_free);
+    return owned.get();
 }
 std::string fmpz_decimal(const fmpz_t z) { return flint_text(fmpz_get_str(nullptr, 10, z)); }
 std::string fmpq_decimal(const fmpq_t q) { return flint_text(fmpq_get_str(nullptr, 10, q)); }
@@ -169,13 +172,23 @@ std::string dyadic_format(const arf_t x, unsigned digits) {
         throw std::out_of_range("the value's binary exponent is beyond MPFR's range");
     return g_format(value.get(), digits);
 }
+namespace {
+// A text that would need an integer of more bits than one can have (resources::representable_integer_bits) is refused
+// with std::out_of_range (CPS_OUT_OF_RANGE) before any of it is formed.
+void representable(const fmpz_t bits) {
+    if (fmpz_cmp_ui(bits, resources::representable_integer_bits) > 0)
+        throw std::out_of_range("the exact value is too large to write");
+}
+} // namespace
 std::string dyadic_rational(const arf_t x) {
     if (arf_is_zero(x)) return "0";
     Integer m, e;
     arf_get_fmpz_2exp(m.value(), e.value(), x); // x = m 2^e, m odd
-    Integer shift;
+    Integer shift, bits;
     fmpz_abs(shift.value(), e.value());
-    if (!fmpz_abs_fits_ui(shift.value())) throw std::out_of_range("the exact value is too large to write");
+    // m 2^e for e >= 0, and m over 2^-e (|e| + 1 bits) otherwise: neither has more than |e| + bits(m) bits.
+    fmpz_add_ui(bits.value(), shift.value(), fmpz_bits(m.value()));
+    representable(bits.value());
     if (fmpz_sgn(e.value()) >= 0) {
         fmpz_mul_2exp(m.value(), m.value(), fmpz_get_ui(shift.value()));
         return fmpz_decimal(m.value());
@@ -184,6 +197,21 @@ std::string dyadic_rational(const arf_t x) {
     fmpz_one(q.value());
     fmpz_mul_2exp(q.value(), q.value(), fmpz_get_ui(shift.value()));
     return fmpz_decimal(m.value()) + "/" + fmpz_decimal(q.value());
+}
+void exact_sum_fits(const arf_t a, const arf_t b) {
+    if (arf_is_zero(a) || arf_is_zero(b)) return; // the other operand, already formed
+    // a = m 2^e with m odd sets the bits from e (its lowest) to e + bits(m) (above its highest); the exact sum's
+    // significand runs from the lower of the lowest to the higher of the tops, plus a carry.
+    Integer m, low, top, other_low, other_top;
+    arf_get_fmpz_2exp(m.value(), low.value(), a);
+    fmpz_add_ui(top.value(), low.value(), fmpz_bits(m.value()));
+    arf_get_fmpz_2exp(m.value(), other_low.value(), b);
+    fmpz_add_ui(other_top.value(), other_low.value(), fmpz_bits(m.value()));
+    if (fmpz_cmp(other_top.value(), top.value()) > 0) fmpz_swap(top.value(), other_top.value());
+    if (fmpz_cmp(other_low.value(), low.value()) < 0) fmpz_swap(low.value(), other_low.value());
+    fmpz_sub(top.value(), top.value(), low.value());
+    fmpz_add_ui(top.value(), top.value(), 1);
+    representable(top.value());
 }
 std::string dyadic_text(const arf_t x) {
     if (arf_is_zero(x)) return "0";

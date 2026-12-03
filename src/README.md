@@ -122,8 +122,9 @@ api/c_api.cpp
        │    └─ solve_complex_query: a fresh complex solve for each refinement
        └─ ComplexQueryState: ordinary engine dispatch and handoffs
             ├─ direct small-degree attempt
-            ├─ auto_selection: choose a maintained route
-            ├─ PreparedPiecewiseState: exact factors → piecewise engines
+            ├─ PreparedInput: Auto's exact preparation of a coefficient list, once, before the route
+            ├─ auto_selection: choose a maintained route, for the input or for each square-free factor
+            ├─ PreparedPiecewiseState: exact factors → piecewise engines, or the secular solve for a factor routed there
             │    └─ a nonfinal stop may hand off to a fresh secular SolveState
             └─ SolveState: coefficient, native secular or program driver
                  ├─ bounded preparation and per-factor state
@@ -174,6 +175,7 @@ piecewise local-model completeness and its whole-route cost remain separate work
 | Secular local solve | [numeric/candidates/local_model_solver.hpp](numeric/candidates/local_model_solver.hpp), [solve/local_model_solver.cpp](solve/local_model_solver.cpp) | Required stateless synchronous capability; recursive local restarts disabled; returned roots remain hints. |
 | Piecewise model | [numeric/models/root_model.hpp](numeric/models/root_model.hpp), [methods/piecewise/piecewise_models.cpp](methods/piecewise/piecewise_models.cpp) | Shared value/error operations are numerical; chart construction and its scheduling belong to the method. |
 | Piecewise rounds | [methods/piecewise/piecewise_rounds.cpp](methods/piecewise/piecewise_rounds.cpp) | Round setup, observation, bounded discovery and next-round scheduling; the outer driver retains cancellation and final cover publication. |
+| Near-complete refinement | [methods/piecewise/piecewise_refinement.cpp](methods/piecewise/piecewise_refinement.cpp) | Uses distinct unfinished singleton owners and shared coefficient-envelope prices to choose between the next two ordinary model rungs. |
 | Adaptive cover attempts | [certify/attempts/newton_cover.hpp](certify/attempts/newton_cover.hpp), [certify/attempts/separated_roots.hpp](certify/attempts/separated_roots.hpp) | Move proposals, retry precision and retain partial covers; proof operations remain lower services. |
 | Original-source predicates | [certify/newton_point.hpp](certify/newton_point.hpp), [certify/winding_count.hpp](certify/winding_count.hpp) | Prove a rectangle or count roots on a circle without candidate-generation state. |
 | Chart certificate | [certify/chart_certificate.hpp](certify/chart_certificate.hpp), [certify/chart_statistics.hpp](certify/chart_statistics.hpp) | Receives only its counters/work, never a piecewise controller or its work prices. |

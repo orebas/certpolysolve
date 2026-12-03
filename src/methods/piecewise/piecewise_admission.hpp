@@ -3,6 +3,7 @@
 #include "input/coefficients/polynomial_input.hpp"
 #include "core/query.hpp"
 #include "numeric/exact/input_structure.hpp"
+#include "methods/piecewise/piecewise_estimate.hpp"
 
 namespace certpolysolve::detail {
 // A single experimental admission rule. These constants schedule work; they
@@ -25,6 +26,7 @@ struct PiecewiseAdmissionPolicy {
     // asks only that (session.cpp), and its own exact preparation proves square-freeness or stops it.
     // History: docs/code-history-20261021.md, piecewise_admission.hpp 1.
     bool prove_squarefree = true;
+    PiecewiseRingPolicy ring_policy = PiecewiseRingPolicy::ClipAtWindow;
 };
 struct PiecewiseAdmission {
     bool selected = false, squarefree_proved = false;

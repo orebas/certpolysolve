@@ -10,6 +10,9 @@
 #include <utility>
 
 namespace certpolysolve::detail {
+class CoefficientEnvelope;
+// Auto keeps its qualified ring geometry. The explicit complex solver and its price share the aggregate bound.
+enum class PiecewiseRingPolicy { ClipAtWindow, BoundTerminalWork };
 // Scheduling estimate only. This reuses the solver's ring/band geometry but
 // builds no local polynomials and makes no mathematical root-count claim.
 struct PiecewiseModelEstimate {
@@ -24,16 +27,24 @@ struct PiecewiseModelEstimate {
     double envelope_bend = 0;
     bool bend_exceeded = false;
 };
+// The two ordinary rung prices reuse their already validated nonconstant source envelope.
+PiecewiseModelEstimate estimate_piecewise_rung(const CoefficientEnvelope &, slong model_bits,
+    const std::function<bool(uint64_t)> &beyond, PiecewiseRingPolicy);
+// Compare the cost assigned to the unfinished roots without overflowing a two-term sum.
+bool partial_refinement_fits(uint64_t unfinished, uint64_t hard, uint64_t intermediate,
+                             uint64_t strong, uint64_t discovery_reserve);
 PiecewiseModelEstimate estimate_piecewise_models(
     const acb_poly_t polynomial, slong model_bits,
     // The bend above which the estimate stops (bend_exceeded); none: no cap.
     std::optional<uint64_t> maximum_envelope_bend = std::nullopt,
     // Called with construction_work + local_work after each ring; true stops
     // the walk (the estimate is then `truncated`).
-    const std::function<bool(uint64_t)> &beyond = {});
+    const std::function<bool(uint64_t)> &beyond = {},
+    PiecewiseRingPolicy ring_policy = PiecewiseRingPolicy::ClipAtWindow);
 // The same from a polynomial's nonzero terms (exponent, ball) in increasing order, the first at exponent 0: the
 // estimate of the polynomial they make, without its zero coefficients (C40's second step).
 PiecewiseModelEstimate estimate_piecewise_models(
     std::span<const std::pair<slong, ComplexBall>> terms, slong model_bits,
-    std::optional<uint64_t> maximum_envelope_bend = std::nullopt, const std::function<bool(uint64_t)> &beyond = {});
+    std::optional<uint64_t> maximum_envelope_bend = std::nullopt, const std::function<bool(uint64_t)> &beyond = {},
+    PiecewiseRingPolicy ring_policy = PiecewiseRingPolicy::ClipAtWindow);
 } // namespace certpolysolve::detail

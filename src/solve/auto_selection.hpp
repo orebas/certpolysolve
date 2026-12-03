@@ -2,6 +2,7 @@
 #include <optional>
 #include "input/coefficients/polynomial_input.hpp"
 #include "core/query.hpp"
+#include "methods/piecewise/piecewise_admission.hpp"
 #include "platform/kernel_variant.hpp"
 
 namespace certpolysolve::detail {
@@ -33,11 +34,16 @@ struct AutoSelection {
     // The most points that attempt's compensated tier may pass on before the attempt ends
     // (heuristics::attempt_pass_limit); zero, no limit, where the reference's prices put the attempt first.
     uint64_t attempt_pass_limit = 0;
+    // The selector's own tests before the admission did not decide (an explicit goal on exact coefficients, a
+    // precision cap that reaches piecewise's start): the route is the admission's verdict, its estimate and, where
+    // asked for, its square-free proof. Auto's dispatch prepares such an input before it routes it (complex_query.cpp).
+    bool estimated = false;
 };
 
 // prove_squarefree false leaves out piecewise admission's square-free proof (PiecewiseAdmissionPolicy): the route
 // then follows its estimate alone.
-AutoSelection select_auto_route(const DensePolynomial &, const cps_options &, bool prove_squarefree = true);
+AutoSelection select_auto_route(const DensePolynomial &, const cps_options &, bool prove_squarefree = true,
+                               PiecewiseRingPolicy = PiecewiseRingPolicy::ClipAtWindow);
 // The same selection from the input object's terms where it needs no coefficient list (the query outside the
 // explicit methods, inexact coefficients, a cap below piecewise's start, or an admission its structure refuses: a
 // power composite's), or nothing where it does (C40's second step).

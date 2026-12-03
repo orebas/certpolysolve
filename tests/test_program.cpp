@@ -14,6 +14,7 @@
 #include "numeric/evaluate/program_machine.hpp"
 #include "numeric/candidates/program_candidates.hpp"
 #include "numeric/candidates/program_seeds.hpp"
+#include "numeric/candidates/program_recurrence_seeds.hpp"
 #include "numeric/evaluate/program_source.hpp"
 #include "numeric/exact/program_structure.hpp"
 #include <algorithm>
@@ -480,6 +481,29 @@ void refusals() {
     // (x^100 + x) - x^100 = x: its leading terms cancel over 99 coefficients, past the widest top series.
     refused("PSPROGRAM 1\nx\npow 0 100\nadd 1 0\nsub 2 1\nout 3\n", Refusal::LeadingUndetermined,
             "leading coefficient not determined");
+    // x^(2^64 - 1): a degree whose coefficient count, the degree plus one, no 64-bit count holds is an overflow, as a
+    // larger one is (x^(2^63) x^(2^63)); it once wrapped that count to 0 and read as an undetermined leading
+    // coefficient (code review of 22 November 2026, N4).
+    refused("PSPROGRAM 1\nx\npow 0 18446744073709551615\nout 1\n", Refusal::ConstantStorage, "program degree overflows");
+    refused("PSPROGRAM 1\nx\npow 0 9223372036854775808\nmul 1 1\nout 2\n", Refusal::ConstantStorage,
+            "program degree overflows");
+    // x^(2^63) and x^(2^64 - 2): a proved degree past 2^63 - 1, the largest a result's degree (int64_t) holds, is the
+    // same overflow; it was once published as a negative degree (-2^63 for x^(2^63)) with the goal met. x^(2^63 - 1)
+    // is ready, and so is (x^(2^63) + x^(2^63 - 1)) - x^(2^63): only the output's degree is bounded.
+    refused("PSPROGRAM 1\nx\npow 0 9223372036854775808\nout 1\n", Refusal::ConstantStorage, "program degree overflows");
+    refused("PSPROGRAM 1\nx\npow 0 18446744073709551614\nout 1\n", Refusal::ConstantStorage, "program degree overflows");
+    // x + 10^(10^12): a constant no GMP integer holds is refused as over the exact storage budget, which is unlimited by
+    // default; making it rational once ended the process inside GMP (SIGFPE), with no bound on the expansion.
+    refused("PSPROGRAM 1\nx\nc 1e1000000000000\nadd 0 1\nout 2\n", Refusal::ConstantStorage,
+            "a program constant exceeds the exact storage budget");
+    constexpr uint64_t largest_degree = 9223372036854775807u;
+    const auto largest = prepare_program(parse_program("PSPROGRAM 1\nx\npow 0 9223372036854775807\nout 1\n"), options);
+    require(largest.ready() && largest.degree == largest_degree, "x^(2^63 - 1) is ready");
+    const auto cancelled = prepare_program(
+        parse_program("PSPROGRAM 1\nx\npow 0 9223372036854775808\npow 0 9223372036854775807\nadd 1 2\nsub 3 1\nout 4\n"),
+        options);
+    require(cancelled.ready() && cancelled.degree == largest_degree,
+            "(x^(2^63) + x^(2^63 - 1)) - x^(2^63) is ready: " + cancelled.diagnostic);
     // (x + 1) - x = 1: a nonzero constant is ready with degree 0 (no roots), not refused.
     const auto constant = prepare_program(parse_program("PSPROGRAM 1\nx\nc 1\nadd 0 1\nsub 2 0\nout 3\n"), options);
     require(constant.ready() && constant.degree == 0 && fmpq_is_one(constant.leading.real.value()), "a constant program");
@@ -991,6 +1015,18 @@ void block_double() {
     require(same_bits(static_cast<double>(big / (B(0x1p900) * B(0x1p899))), 2.0), "block double: back into range");
     require(B(0x1p900) < big && -big < B(-0x1p900) && B() < big && -big < B(), "block double: the order across exponents");
     require(std::abs(machine::logabs(machine::sqrt(big)) - 900) < 1e-12, "block double: the square root beyond binary64");
+    // A value that is not finite stays so, as in IEEE arithmetic (code review of 22 November 2026, N1): 0 / 0, 0 x inf,
+    // 0 x NaN and 0 / NaN are NaN, while 0 over or times a finite value, and 0 / inf, are 0; a NaN (exponent 0) or an
+    // inf added to 2^1800 (exponent 7), which a sum once dropped as below 2^-256 of it, is not finite.
+    const B zero, nan(std::numeric_limits<double>::quiet_NaN()), inf(std::numeric_limits<double>::infinity());
+    require(!machine::finite(zero / zero) && !machine::finite(zero * inf) && !machine::finite(inf * zero) &&
+                !machine::finite(zero * nan) && !machine::finite(nan * zero) && !machine::finite(zero / nan),
+            "block double: 0 / 0, 0 x inf and 0 x NaN are not finite");
+    require(zero / inf == zero && zero * B(3.0) == zero && zero / B(-3.0) == zero && B(-3.0) * zero == zero,
+            "block double: 0 times or over a finite value, and 0 / inf, are 0");
+    require(!machine::finite(big + nan) && !machine::finite(nan + big) && !machine::finite(big - nan) &&
+                !machine::finite(big + inf) && !machine::finite(-big + inf),
+            "block double: a sum with a value that is not finite is not finite");
     // Through balls: 2^-5000 and 3 * 2^7001 both ways, exactly.
     for (const auto &[mantissa_value, power] : {std::pair{1.0, -5000L}, std::pair{3.0, 7001L}}) {
         Float in, out;
@@ -1169,6 +1205,10 @@ void deflated_evaluator() {
             ++compared;
         }
         require(!m.evaluate_one({0.0, 0.0}).finite, c.label + ": a point at 0 is not finite");
+        // The range tier too: its division by z at 0 is 0 / 0, which BlockDouble once made 0 (code review of 22
+        // November 2026, N1).
+        require(!scaled.evaluate_one({machine::BlockDouble(0.0), machine::BlockDouble(0.0)}).finite,
+                c.label + ": a point at 0 is not finite in the range tier");
     }
     require(compared >= 50, "deflated evaluator: " + std::to_string(compared) + " points compared");
     // x^2 (x - 1) (x - 2i) (x + 3/2 + i): the counts of q's three roots in binary64, and the stage converges them.
@@ -2242,6 +2282,64 @@ void recurrence_seeding() {
     std::cout << "recurrence seeds: Mandelbrot k = 8 and x q^3 - 2 seeded, T_128 not\n";
 }
 
+// Recurrence seeds are binary64 proposals, finite or none (code review of 22 November 2026, A3). A root bound beyond
+// binary64's range put the leftover seeds at infinity, 0 x inf = NaN on the axes, and the NaN seeds reached std::sort
+// (undefined behaviour) and the stage: (x - 2^1030) q^3 - 2 stopped at the precision cap with all 94 components
+// pending, where (x - 2^900) q^3 - 2 is solved. Now the rule declines, `out` untouched, and the circle counts seed
+// (that solve then meets its goal, after about two minutes of ball sweeps, too long for this test).
+void recurrence_seed_range() {
+    const auto m5 = mandelbrot(5);
+    Program p = detail_of(m5);
+    const auto q = *p.output;
+    const auto cube = node(p, ProgramOp::Power, q, 0, 3);
+    const auto x = node(p, ProgramOp::Variable);
+    const auto product = node(p, ProgramOp::Multiply, x, cube);
+    p.output = node(p, ProgramOp::Subtract, product, p.append_constant(gaussian("2")));
+    // x q^3 - 2: 93 seeds from q's roots and one on the bound's circle, here a valid bound of 2^2000.
+    const cps_options options;
+    CandidateStatistics statistics{};
+    RecurrenceSeedReport report;
+    Magnitude beyond;
+    mag_one(beyond.value());
+    mag_mul_2exp_si(beyond.value(), beyond.value(), 2000);
+    RootVector seeds(94);
+    const bool placed = recurrence_seeds(seeds.data(), p, 94, beyond.value(), 85, options, statistics, report);
+    for (slong i = 0; i < 94; ++i)
+        require(placed ? acb_is_finite(seeds.data() + i) : acb_is_zero(seeds.data() + i),
+                "recurrence seeds beyond binary64: seed " + std::to_string(i) + " is not finite, or was written on a refusal");
+    // The same program at its own root bound keeps its structural seeds.
+    const auto prepared = prepare_program(p, options);
+    require(prepared.ready() && prepared.degree == 94, "recurrence seeds: x q^3 - 2 prepared");
+    require(recurrence_seeds(seeds.data(), p, 94, prepared.root_bound.value(), 85, options, statistics, report),
+            "recurrence seeds: x q^3 - 2 at its root bound is seeded");
+    for (slong i = 0; i < 94; ++i)
+        require(acb_is_finite(seeds.data() + i), "recurrence seeds: a seed within range is not finite");
+    require(placed && report.seeded == 93 && report.leftover == 1,
+            "recurrence seeds: a bound beyond binary64 lost the structural seeds");
+    // (x - 2^1030) q^3 - 2: its constant leaves binary64 (29 November 2026), so F(r, y) = (r - 2^1030) y^3 - 2 is
+    // built with an exponent of its own and scaled; its 93 roots near q's roots are seeded, and the leftover seed,
+    // for the root near 2^1030, is written from the bound in Arb. Until then the program had no structural seed and
+    // its public solve took 99 s from the circle counts.
+    Program far = detail_of(m5);
+    {
+        const auto fq = *far.output;
+        const auto fcube = node(far, ProgramOp::Power, fq, 0, 3);
+        const auto fx = node(far, ProgramOp::Variable);
+        const auto shifted = node(far, ProgramOp::Subtract, fx, far.append_constant(gaussian("1@1030")));
+        const auto fproduct = node(far, ProgramOp::Multiply, shifted, fcube);
+        far.output = node(far, ProgramOp::Subtract, fproduct, far.append_constant(gaussian("2")));
+    }
+    const auto far_prepared = prepare_program(far, options);
+    require(far_prepared.ready() && far_prepared.degree == 94, "recurrence seeds: (x - 2^1030) q^3 - 2 prepared");
+    RecurrenceSeedReport far_report;
+    require(recurrence_seeds(seeds.data(), far, 94, far_prepared.root_bound.value(), 85, options, statistics, far_report) &&
+                far_report.seeded == 93 && far_report.leftover == 1,
+            "recurrence seeds: (x - 2^1030) q^3 - 2 lost its structural seeds");
+    for (slong i = 0; i < 94; ++i)
+        require(acb_is_finite(seeds.data() + i), "recurrence seeds: a seed of (x - 2^1030) q^3 - 2 is not finite");
+    std::cout << "recurrence seeds: a root bound beyond binary64 seeded; within it seeded; a constant beyond it seeded\n";
+}
+
 // The product lift (output_factors; 18 October 2026): a product of distinct factors solved factor by factor,
 // its covers lifted and united; a root shared by two factors sends the output whole to the pipeline; a factor's stop
 // at the cap is the product's.
@@ -2322,6 +2420,19 @@ void product_lift() {
             total += box.count;
         }
         require(total == 3, "product lift: the stopped cover counts the degree");
+    }
+    {
+        // A budget stop before the first factor, under a goal the global cover meets: (x - 1)(x + 2) with clusters of
+        // radius 2^20 and one work unit, which the preparation takes. The answer is the global cover, which meets the
+        // goal, so it is a success, as for the same program solved whole: a met goal is never published with a stop
+        // (invariant I2; code review of 22 November 2026, S5).
+        const auto met = solve_program(parse_program("PSPROGRAM 1\nx\nc -1\nadd 0 1\nc 2\nadd 0 3\nmul 2 4\nout 5\n"),
+                                       certpolysolve::Options{.goal = certpolysolve::Goal::clusters(1048576),
+                                                              .work_budget = 1});
+        require(met.complete() && met.goal_met() && cps_result_termination(met.get()) == CPS_SUCCESS &&
+                    cps_result_stop_reason(met.get()) == CPS_STOP_NONE &&
+                    met.message().find("0 of them solved before the stop") != std::string::npos,
+                "product lift: a stop before any factor with the goal met is a success: " + met.message());
     }
     std::cout << "product lift: two structured factors, multiplicities proved, a shared root solved whole, a cap stop\n";
 }
@@ -3131,6 +3242,19 @@ void zero_roots() {
             require(at_zero == expected, label + ": the point 0 counts " + std::to_string(at_zero));
         }
     }
+    // A cancellation reaches the order's series runs: (x + 3^100)^2 - 3^200 needs several (its constant terms cancel 317
+    // bits), and after the first a cancelled call stops with no claim, where it once ran them all (code review of 22
+    // November 2026, N3).
+    {
+        struct Always {
+            static int poll(void *) { return 1; }
+        };
+        cps_options cancelling;
+        cancelling.cancel = Always::poll;
+        const auto &first = detail_of(cases.front().program);
+        require(prepare_program(first, defaults).zero_order == 1 && prepare_program(first, cancelling).zero_order == 0,
+                cases.front().label + ": a cancelled preparation claims no root at zero");
+    }
     // U_25 under a cap of 32 bits, where the fuzz family's solve spun: it ends well inside a budget.
     {
         certpolysolve::Options options;
@@ -3375,6 +3499,13 @@ void solve_refusals() {
     require(cps_result_termination(too_long.get()) == CPS_UNSUPPORTED_QUERY &&
                 cps_result_stop_reason(too_long.get()) == CPS_STOP_INPUT && too_long.preparation_limited(),
             "length over the operations allowed: " + too_long.message());
+    // A degree past 2^63 - 1 is refused as an overflow, not published as a negative degree with the goal met.
+    const auto overflow = solve_program(parse_program("PSPROGRAM 1\nx\npow 0 9223372036854775808\nout 1\n"),
+                                        certpolysolve::Options{});
+    require(cps_result_termination(overflow.get()) == CPS_UNSUPPORTED_QUERY &&
+                cps_result_stop_reason(overflow.get()) == CPS_STOP_INPUT && !overflow.goal_met() &&
+                overflow.message().find("program degree overflows") != std::string::npos,
+            "x^(2^63) refused as a degree overflow: " + overflow.message());
     certpolysolve::ResourceLimits tiny;
     tiny.temporary_bytes = 16;
     const auto storage = solve_program(program, certpolysolve::Options{.resources = tiny});
@@ -3587,6 +3718,7 @@ int main(int argc, char **argv) {
         zero_roots();
         recurrence_structure();
         recurrence_seeding();
+        recurrence_seed_range();
         close_pair_at_the_cap();
         default_goal();
         budgets();

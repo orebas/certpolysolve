@@ -333,6 +333,17 @@ bool isolate_complex(std::vector<Root> &result, const acb_poly_t polynomial, uin
                     acb_div_ui(state.unresolved_center.value(), state.unresolved_center.value(),
                                static_cast<ulong>(state.unresolved_count), precision);
                 acb_get_mid(state.unresolved_center.value(), state.unresolved_center.value());
+                // How far the unresolved approximations lie from their centre (an upper bound).
+                Magnitude spread, distance;
+                ComplexBall difference;
+                for (slong i = isolated; i < reduced_degree; ++i) {
+                    acb_sub(difference.value(), roots.data() + i, state.unresolved_center.value(), precision);
+                    acb_get_mag(distance.value(), difference.value());
+                    mag_max(spread.value(), spread.value(), distance.value());
+                }
+                state.unresolved_spread_log2 = mag_is_zero(spread.value()) || mag_is_inf(spread.value())
+                                                   ? -std::numeric_limits<double>::infinity()
+                                                   : mag_get_d_log2_approx(spread.value());
             }
         }
         bool reusable = true;

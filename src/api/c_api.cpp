@@ -659,6 +659,7 @@ cps_error cps_dyadic_midpoint(cps_dyadic_view a, cps_dyadic_view b, char *buffer
         certpolysolve::detail::Float x, y, m;
         certpolysolve::detail::parse_dyadic(x.value(), a);
         certpolysolve::detail::parse_dyadic(y.value(), b);
+        certpolysolve::detail::exact_sum_fits(x.value(), y.value());
         arf_add(m.value(), x.value(), y.value(), ARF_PREC_EXACT, ARF_RND_DOWN);
         arf_mul_2exp_si(m.value(), m.value(), -1);
         write_text(certpolysolve::detail::dyadic_text(m.value()), buffer, size, length);
@@ -669,6 +670,7 @@ cps_error cps_dyadic_width(cps_dyadic_view a, cps_dyadic_view b, char *buffer, s
         certpolysolve::detail::Float x, y, w;
         certpolysolve::detail::parse_dyadic(x.value(), a);
         certpolysolve::detail::parse_dyadic(y.value(), b);
+        certpolysolve::detail::exact_sum_fits(x.value(), y.value());
         arf_sub(w.value(), y.value(), x.value(), ARF_PREC_EXACT, ARF_RND_DOWN);
         write_text(certpolysolve::detail::dyadic_text(w.value()), buffer, size, length);
     });
@@ -1073,6 +1075,7 @@ cps_error cps_result_get_statistics(const cps_result *r, cps_statistics *out) {
         s.exact_factors = r->statistics.exact_factors;
         s.total_ns = r->total_ns;
         s.preparation_ns = add(r->statistics.preprocessing_ns, r->carried_v1.preprocessing_ns);
+        s.solve_sweeps = r->progress.solve_sweeps;
         fill_sized(out, s);
     });
 }

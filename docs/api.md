@@ -153,7 +153,7 @@ int main() {
 | `CPS_INVALID_ARGUMENT` (1) | The call broke a precondition: a NULL required pointer, a malformed literal, a value outside its range, an operand that is not an earlier node, a program without an output at the solve, or a usage error of the solve (section 7). |
 | `CPS_OUT_OF_MEMORY` (2) | An allocation of the library's own failed. Nothing was published. (An allocation failure inside FLINT or GMP aborts the process: section 10.) |
 | `CPS_INTERNAL_ERROR` (3) | Anything else failed inside the library. No partial result is published. |
-| `CPS_OUT_OF_RANGE` (4) | The request is well formed but beyond what the library represents or admits: an index at or past the end of a sequence (a region, a component); an exponent above 2^63 − 1, or arithmetic whose result's degree would be; at the solve, a degree beyond what memory or a coefficient list can address; a precision above 2^63 − 2; a literal longer than addressable storage; a secular equation over its resource limits at creation; a binary64 conversion that overflows or turns a nonzero value into zero; a decimal outside MPFR's exponent range (`cps_dyadic_format`). |
+| `CPS_OUT_OF_RANGE` (4) | The request is well formed but beyond what the library represents or admits: an index at or past the end of a sequence (a region, a component); an exponent above 2^63 − 1, or arithmetic whose result's degree would be; at the solve, a degree beyond what memory or a coefficient list can address; a precision above 2^63 − 2; a literal longer than addressable storage; a secular equation over its resource limits at creation; a binary64 conversion that overflows or turns a nonzero value into zero; a decimal outside MPFR's exponent range (`cps_dyadic_format`); an exact fraction, midpoint or width whose integers would need more than 2^31 − 1 limbs, GMP's integer size (`cps_dyadic_rational`, `cps_dyadic_midpoint`, `cps_dyadic_width`), and a coefficient whose written-out value would (`cps_polynomial_get_coefficient`, the polynomial arithmetic). |
 | `CPS_UNRESOLVED` (5) | A binary64 approximation was asked of a region the result does not resolve (section 8). |
 
 - A function of another return type cannot fail. Given NULL, it returns a fallback (below).
@@ -253,7 +253,7 @@ is checked when the library uses it, not when the `Number` is made.
 | Time limit | Seconds (C: a `double`; C++: a `std::chrono` duration), on a monotonic clock |
 | Times in the statistics | Nanoseconds of wall time, on a monotonic clock |
 | Work budget | Controller work units (section 6) |
-| Iteration budget | Sweeps of the simultaneous iterations |
+| Iteration budget | Sweeps of the simultaneous iterations in one solve |
 | Live cells | Search squares kept at once |
 | Resource limits | Bits, word operations and bytes, each a per-stage estimate |
 | Region ends | mantissa · 2^exponent, two decimal integer strings |
@@ -319,7 +319,8 @@ const Polynomial cube(lines);                                // x^3 - 2
 | `std::format("{}", p)`, `std::println` | |
 
 - A coefficient part comes back as exact text in the literal grammar ("p/q", "p", or "m@e" for a binary
-  exponent), so the text sets the same value again.
+  exponent), so the text sets the same value again. A decimal exponent is written out, and a part whose value would
+  need more than 2^31 − 1 limbs to write out (as in the arithmetic below) gives `CPS_OUT_OF_RANGE`.
 - Every C call that writes text follows one protocol: at most `size` bytes, the terminating NUL included, go into
   `buffer`; `*length` (if not NULL) receives the full length without the NUL, so `size` 0 asks for the length.
   A short buffer is not an error: the call returns `CPS_OK` with the text cut to `size` − 1 bytes and a NUL, and
@@ -341,7 +342,9 @@ const Polynomial cube(lines);                                // x^3 - 2
 
 - The arithmetic is exact, over the Gaussian rationals. Every coefficient of an operand must be exact: a ball
   coefficient gives `CPS_INVALID_ARGUMENT` (in C++, a bad result polynomial).
-- A coefficient's exponent is expanded as written: `"1@1000000"` is a million-bit integer.
+- A coefficient's exponent is expanded as written: `"1@1000000"` is a million-bit integer. A coefficient whose
+  expansion would need more than 2^31 − 1 limbs (GMP's integer size; counting one bit for each power of two and four
+  for each power of ten, so already a decimal exponent of 4 · 10^10) gives `CPS_OUT_OF_RANGE`.
 - The arithmetic works on the terms. A product, or a step of a power, pairs terms when that pairs no more of them
   than the dense result has coefficients, and is dense otherwise: (x¹⁰⁰⁰⁰⁰⁰ + 1)² stays three terms.
 - A result whose degree would exceed 2^63 − 1 gives `CPS_OUT_OF_RANGE`.
@@ -509,8 +512,8 @@ const certpolysolve::Program parsed("PSPROGRAM 1\nx\nmul 0 0\nout 1\n"); // the 
   with count and multiplicity n.
 - Outcomes that depend on the program: `CPS_ZERO_POLYNOMIAL` for a program that computes zero;
   `CPS_INDETERMINATE_DEGREE` when its leading terms cancel beyond what the library resolves; `CPS_UNSUPPORTED_QUERY`
-  with `CPS_STOP_INPUT` when its length or the solve's storage exceeds the resource limits. A nonzero constant is
-  answered as degree 0 with no roots.
+  with `CPS_STOP_INPUT` when its length or the solve's storage exceeds the resource limits, or its degree exceeds
+  2^63 − 1 (“program degree overflows”). A nonzero constant is answered as degree 0 with no roots.
 - The budgets, the time limit, the token and the iteration budget apply as for coefficients. The solve copies the
   program, so it may be destroyed after the call.
 
@@ -600,6 +603,8 @@ it is checked with outward bounds.
   clears it and sets `CPS_GOAL_DEFAULT`. `cps_options_set_goal(o, CPS_CLUSTER_RADIUS)` needs a positive radius set
   first (`CPS_INVALID_ARGUMENT` otherwise), and every other goal clears the radius. In C++, `Goal::clusters(0)` is
   the default goal.
+- In C++, the cluster radius and the absolute tolerance are each one real number: a `Number` with an imaginary part
+  other than zero is refused, and the solve returns `Stop::error`. (In C they are single literals.)
 - Settings that the query does not use are ignored, not rejected: the tolerance under the cluster-radius goal, the
   requested precision under the isolation goal.
 
@@ -618,16 +623,22 @@ it is checked with outward bounds.
 **Live cells.** The most search squares subdivision keeps at once, parents and untested children included. Not a
 byte limit. A search it blocks ends with `CPS_WORK_LIMIT` and `CPS_STOP_CELL_BUDGET`.
 
-**Iteration budget.** At most this many sweeps of the simultaneous iterations: the Aberth and secular packets of
-the classical and secular methods, at every precision, the binary64 ones included, counted by
-`cps_statistics.sweeps`.
+**Iteration budget.** At most this many sweeps of the simultaneous iterations (the Aberth and secular packets, at
+every precision, the binary64 ones included) in each solve of the classical or secular method that the call makes.
+- Each of these is one solve with the whole budget: the method's own solve (forced, or the route Auto chose); the
+  secular method's solve of an input that the piecewise method hands on; the solve of each factor, where the input
+  is split into factors that take routes of their own; and the certificate attempt's binary64 packet, on the input
+  or on such a factor. A call that makes several solves may make more sweeps in all.
+- A solve's own retries, refinements and nested local solves share its budget, and so do the real-only route's
+  solves at doubled accuracy and the parts of a program's solve.
+- `cps_statistics.solve_sweeps` is the most sweeps one solve made, never more than the budget;
+  `cps_statistics.sweeps` counts every sweep of the call.
 - Not under it: subdivision and the exact real-root isolation, which make no sweeps; the real-only route's
-  attempts (the sparse recursion and the axis charts); and the piecewise method's own work (its solves of small
-  local models appear in `sweeps` but are not sweeps of the input). Their limits are the work and cell budgets,
-  the time limit and the token. A solve the piecewise method hands to the secular method is under the budget from
-  the hand-off on.
-- A spent budget returns the last certified cover with `CPS_WORK_LIMIT` and `CPS_STOP_ITERATION_BUDGET`. The value
-  changes no engine's own packet lengths.
+  attempts (the sparse recursion and the axis charts); and the piecewise method's own work, its solves of small
+  local models and its small-factor finisher included (their sweeps appear in `sweeps`, not in `solve_sweeps`).
+  Their limits, and the whole call's, are the work and cell budgets, the time limit and the token.
+- When a solve spends its budget the call returns its last certified cover with `CPS_WORK_LIMIT` and
+  `CPS_STOP_ITERATION_BUDGET`. The value changes no engine's own packet lengths.
 - It is not a time bound: a sweep at tens of thousands of bits costs as much as a million binary64 sweeps. Use the
   time limit for a deadline.
 
@@ -780,9 +791,10 @@ constant polynomial, the empty secular sum and a constant program alike.
   range, and its precision budget. The regime exit is Auto's where Auto would choose piecewise (piecewise leaves
   once its work overruns the selector's estimate by a global solve's minimum budget), and elsewhere piecewise leaves
   once its work passes that budget: so on an input Auto sends to piecewise, forcing piecewise gives Auto's piecewise
-  route, and on most others the answer comes from secular after a short attempt. `cps_result_handoff` reports the
-  hand-off and its reason. The caller's own stops stay with piecewise: a spent work budget, the time limit, the
-  token.
+  route, except that Auto's also leaves at the end of a round, from the second on, that found no root the round
+  before it had not, and the forced method goes on until its regime exit; on most other inputs the answer comes from
+  secular after a short attempt. `cps_result_handoff` reports the hand-off and its reason. The caller's own stops stay
+  with piecewise: a spent work budget, the time limit, the token.
 
 ### Real-only queries and regions
 
@@ -984,10 +996,11 @@ typedef struct cps_root_view {
 
 | C++ (`Dyadic`, `Interval`) | C | |
 |---|---|---|
-| `a <=> b`, `a == b`; with integers and doubles too (`root.box.real.hi < 0`) | `cps_dyadic_compare(a, b, &order)`: −1, 0 or 1 | exact comparison |
-| `d.to_double(Rounding::down)`, `nearest` (the default), `up` | `cps_dyadic_to_double(d, CPS_ROUND_DOWN / _NEAREST / _UP, &out)` | the binary64 number rounded toward −∞, to nearest or toward +∞, correctly also where the exponent range overflows or underflows |
-| `d.to_string()` | `cps_dyadic_rational(d, buffer, size, &length)` | the exact value, "p/q" or "p" in lowest terms |
-| `d.format(n)`; `std::format("{:.N}", d)` (`{}`: 17 digits) | `cps_dyadic_format(d, n, buffer, size, &length)` | decimal with at most n significant digits |
+| `a <=> b`, `a == b`; with integers and doubles too (`root.box.real.hi < 0`) | `cps_dyadic_compare(a, b, &order)`: −1, 0 or 1 | exact comparison; in C++ a `std::partial_ordering`, unordered where either is no number (below) |
+| `d.ok()` | | whether `d` is a number (below) |
+| `d.to_double(Rounding::down)`, `nearest` (the default), `up` | `cps_dyadic_to_double(d, CPS_ROUND_DOWN / _NEAREST / _UP, &out)` | the binary64 number rounded toward −∞, to nearest or toward +∞, correctly also where the exponent range overflows or underflows; in C++ NaN where `d` is no number |
+| `d.to_string()` | `cps_dyadic_rational(d, buffer, size, &length)` | the exact value, "p/q" or "p" in lowest terms; where an integer of the fraction is too large to write (below), C++ gives "m@e" |
+| `d.format(n)`; `std::format("{:.N}", d)` (`{}`: 17 digits) | `cps_dyadic_format(d, n, buffer, size, &length)` | decimal with at most n significant digits; beyond the decimals' range (below), C++ gives the exact "m@e" |
 | `interval.mid()`, `interval.width()` | `cps_dyadic_midpoint(a, b, ...)`, `cps_dyadic_width(a, b, ...)` | (a + b)/2 and b − a, exact; C writes "m@e" |
 | `interval.contains(x)`, `interval.is_point()`; `std::format("{}", interval)` gives "[lo, hi]" | | |
 | `certpolysolve::to_mpq(d)` (`<certpolysolve/gmp.hpp>`) | | the exact value as `mpq_class` |
@@ -995,8 +1008,16 @@ typedef struct cps_root_view {
 - `cps_dyadic_format` writes as C's `"%.*g"` writes a double with n (≥ 1) as its precision, and as C++'s
   `std::format("{:.N}")` does: at most n significant digits, correctly rounded to nearest with ties to even,
   trailing zeros dropped, the exponent form (`7e-30`) below 10⁻⁴ and from 10ⁿ. The decimal point is `.` whatever the
-  host's locale. A value beyond MPFR's exponent range (about 2^(±2^30)) gives `CPS_OUT_OF_RANGE`.
+  host's locale. A value beyond MPFR's exponent range (about 2^(±2^30)) gives `CPS_OUT_OF_RANGE`;
+  C++ prints it as the exact "m@e", in an `Interval` and in a `Root`'s `{:.N}` too.
+- `cps_dyadic_rational`, `cps_dyadic_midpoint` and `cps_dyadic_width` give `CPS_OUT_OF_RANGE` for an exact value
+  whose integers would need more than 2^31 − 1 limbs (about 1.4 · 10^11 bits), which no GMP integer holds.
 - A malformed or NULL end gives `CPS_INVALID_ARGUMENT`. The text calls follow the buffer protocol of section 3.
+- C++: every end a solve returns is a number. A `Dyadic` you make from a NaN, an infinity or text that is no number is
+  not one, and neither is a `mid()` or `width()` that C refuses with `CPS_OUT_OF_RANGE`. It behaves as a double's NaN
+  does: `ok()` is false, only `!=` is true of it (even compared with itself), no interval contains it, and it is NaN
+  as a double, so `Root::centre()` is NaN in that coordinate. It never reaches a solve: a `Dyadic` is no input, and a
+  solve given such text refuses it (`Stop::error`).
 - A `Root` prints as its centre: `{}` to double precision, `{:.N}` with N digits from the exact box.
 
 ### Approximations
@@ -1077,7 +1098,7 @@ centre, and it may overflow to infinity or underflow to zero.
 
 | C++ | C | |
 |---|---|---|
-| `sufficient_work_bits()` | `cps_result_sufficient_work_bits(r)` | 0 unless the solve stopped at its precision cap (`CPS_PRECISION_LIMIT` with `CPS_STOP_PRECISION`) on exact real input, whose distinct factors are then integer polynomials; then 2 · (separation bits + size bits + requested bits) from Mahler's root-separation bound: a cap at which the roots can be isolated at the requested precision. A bound, not a promise that a solve under it meets its goal within its other budgets. |
+| `sufficient_work_bits()` | `cps_result_sufficient_work_bits(r)` | 0 unless the solve stopped at its precision cap (`CPS_PRECISION_LIMIT` with `CPS_STOP_PRECISION`) on exact real input, whose distinct factors are then integer polynomials; then 2 · (separation bits + size bits + requested bits) from Mahler's root-separation bound on the square-free part in x (a root at zero and powers x^k included): a cap at which the roots can be isolated at the requested precision. A bound, not a promise that a solve under it meets its goal within its other budgets. Still 0 where that product would exceed the exact storage limit. |
 | `squarefree()`: `Squarefree::proved`, `disproved`, `unknown` | `cps_result_squarefree(r)`: `CPS_SQUAREFREE_PROVED`, `_DISPROVED`, `_UNKNOWN` | proved: every root is simple; disproved: a root of multiplicity above one is proved; unknown: neither (also where exact preparation was limited, and on ball input). A program's verdict comes from its image modulo a word-size prime, so it is proved or unknown. |
 | `handoff()`: `Handoff::none`, `regime_exit`, `storage`, `range`, `precision` | `cps_result_handoff(r)`: `CPS_HANDOFF_NONE`, `_REGIME_EXIT`, `_STORAGE`, `_RANGE`, `_PRECISION` | the piecewise method, forced or chosen by Auto, handed the solve to the secular method within the call, and why: it spent more than a global solve's predicted cost, its storage was refused, the coefficients' exponents exceed its working range, or it reached its precision budget. The answer then comes from the secular method. |
 | `preparation_limited()` | `cps_result_preparation_limited(r)` | exact preparation was refused or limited by the resource limits, so multiplicities may be unknown |
@@ -1103,7 +1124,7 @@ Statistics are observations, not certificates; a field may be zero for a stage t
 |---|---|
 | `size` | in: `sizeof(cps_statistics)`; out: the bytes filled |
 | `work_units` | controller work units the call spent, every engine and internal solve included |
-| `sweeps` | sweeps of the simultaneous iterations: what the iteration budget counts |
+| `sweeps` | sweeps of the simultaneous iterations, every solve of the call included |
 | `precision_increases` | raises of the outer working precision |
 | `final_work_bits` | the last outer working precision (`cps_result_work_bits`) |
 | `highest_work_bits` | the highest outer working precision reached |
@@ -1113,6 +1134,7 @@ Statistics are observations, not certificates; a field may be zero for a stage t
 | `exact_factors` | factors produced by exact preparation |
 | `total_ns` | wall time of the call, on the solve's monotonic clock |
 | `preparation_ns` | wall time of exact preparation, every engine included |
+| `solve_sweeps` | the most sweeps one solve made: what the iteration budget bounds |
 
 **The engines' counters** (`cps_engine_counters`) are diagnostics: fields may be added, removed or renamed in any
 release. They hold stage times in nanoseconds (`input_enclosure_ns` to `regeneration_ns`; the stages overlap),
@@ -1226,9 +1248,9 @@ destroy functions.
 
 | C | C++ | |
 |---|---|---|
-| `CPS_VERSION_MAJOR` 0, `CPS_VERSION_MINOR` 6, `CPS_VERSION_PATCH` 0, `CPS_VERSION_STRING` "0.6.0" | the same macros | the version of the headers |
+| `CPS_VERSION_MAJOR` 0, `CPS_VERSION_MINOR` 7, `CPS_VERSION_PATCH` 0, `CPS_VERSION_STRING` "0.7.0" | the same macros | the version of the headers |
 | `cps_version()` | `certpolysolve::version()` | the library's version string: `CPS_VERSION_STRING` of the headers it was built with |
-| `CPS_ABI_VERSION` (2), `cps_abi_version()` | `certpolysolve::abi_version()` | the binary interface's number, raised whenever it changes; informational |
+| `CPS_ABI_VERSION` (3), `cps_abi_version()` | `certpolysolve::abi_version()` | the binary interface's number, raised whenever it changes; informational |
 | `cps_backend_version()` | `certpolysolve::backend_version()` | FLINT's version string |
 
 Before 1.0.0 no compatibility of any kind is promised: any release may change the API, the ABI and the behaviour.

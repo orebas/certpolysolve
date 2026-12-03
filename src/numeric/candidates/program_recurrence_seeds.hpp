@@ -23,9 +23,12 @@ struct RecurrenceSeedReport {
     uint64_t seeded = 0, leftover = 0; // the output's seeds from q's roots, and on the root bound's circle
 };
 // Writes `degree` seeds for the program's output (its degree proved `degree`, its roots within `root_bound`) when the
-// output is a squaring recurrence and `degree` exceeds `threshold`. The rough solves below take the circle counts
-// at `precision` where the rule does not apply. False, with `out` untouched, otherwise, or when a rough solve below
-// refuses or is cancelled; the statistics count every evaluation and sweep taken.
+// output is a squaring recurrence and `degree` exceeds `threshold`; every seed is finite: a double, or, on the
+// circle of a root bound beyond binary64's range, written from the bound in Arb. The rough solves
+// below take the circle counts at `precision` where the rule does not apply. A constant or value beyond binary64's
+// range is carried with an exponent of its own (BlockDouble) and F(r, y)'s coefficients scaled by one power of two.
+// False, with `out` untouched, otherwise, when a structural seed would not be a finite double, or when a rough solve
+// below refuses or is cancelled; the statistics count every evaluation and sweep taken.
 bool recurrence_seeds(acb_ptr out, const Program &program, uint64_t degree, const mag_t root_bound, slong precision,
                       const cps_options &options, certpolysolve::detail::CandidateStatistics &statistics, RecurrenceSeedReport &report,
                       uint64_t threshold = 64);

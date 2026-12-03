@@ -1,6 +1,8 @@
 #pragma once
 #include "core/query.hpp"
 #include "core/engine_policy.hpp"
+#include "numeric/exact/modular_squarefree.hpp"
+#include <optional>
 #include <span>
 
 namespace certpolysolve::detail {
@@ -24,8 +26,12 @@ struct GaussianDecomposition {
 // that admission (a per-stage estimate, docs/resource-policy.md). Below the
 // coefficient count the exact_operations allowance admits no stage at all and
 // the decomposition is refused before any runs.
+// `split_known`: the verdict of squarefree_modular on these same coefficients under these options, where the caller
+// has it (the preparation made before a method, exact_preprocessing.hpp); it stands for the split prime's test here,
+// which is the same call, and that test is not run again.
 GaussianDecomposition exact_complex_factors(std::span<const Coefficient> coefficients,
-                                            const cps_options& options, const EnginePolicy *trace = nullptr);
+                                            const cps_options& options, const EnginePolicy *trace = nullptr,
+                                            std::optional<ModularSquarefreeResult> split_known = std::nullopt);
 // Words an element of the extension-field proof takes (its admission): an
 // fq_nmod element, a polynomial of two residues with its header, in each of
 // its three polynomials.

@@ -445,7 +445,7 @@ void polish(RootVector &points, slong count, const RootModel &model, const cps_o
             } else acb_poly_evaluate2(value.value(), derivative.value(), model.polynomial.value(), points[i], precision);
             }
             upper(value_bound.value(), value.value());
-            const bool skip_bound = config.reuse_polish_bound &&
+            const bool skip_bound = config.reuse_polish_bound && !model.input_jet &&
                 !arb_lt(value_bound.value(), global_floor.value());
             if (skip_bound) {
                 // root_model_error returns the global bound or a provably
@@ -455,7 +455,7 @@ void polish(RootVector &points, slong count, const RootModel &model, const cps_o
                 // changing a Newton step or the exact stopping decision.
                 model_floor = global_floor;
                 ++stats.polish_bounds_skipped;
-            } else if (config.aligned_polish && model.error_envelope) {
+            } else if ((config.aligned_polish && model.error_envelope) || model.input_jet) {
                 OptionalStageTimer detail(stats.polish_error_bound_ns, config.detailed_accounting);
                 // Proposal stopping is a scheduling decision. Evaluate the
                 // shared remainder on an outward candidate rectangle; final

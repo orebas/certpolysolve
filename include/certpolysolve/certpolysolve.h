@@ -18,13 +18,13 @@
 extern "C" {
 #endif
 
-#define CPS_ABI_VERSION 2u
+#define CPS_ABI_VERSION 3u
 /* The version of these headers; cps_version() reports the library's. No compatibility of any kind is promised
    before 1.0.0. */
 #define CPS_VERSION_MAJOR 0
-#define CPS_VERSION_MINOR 6
+#define CPS_VERSION_MINOR 7
 #define CPS_VERSION_PATCH 0
-#define CPS_VERSION_STRING "0.6.0"
+#define CPS_VERSION_STRING "0.7.0"
 typedef struct cps_polynomial cps_polynomial;
 typedef struct cps_options cps_options;
 typedef struct cps_result cps_result;
@@ -96,7 +96,8 @@ CPS_API cps_error cps_dyadic_to_double(cps_dyadic_view x, cps_rounding rounding,
    (about 2^(+/-2^30)) is CPS_OUT_OF_RANGE.
    cps_dyadic_rational: the exact value, "p/q" or "p" in lowest terms (as long as the exponent makes it).
    cps_dyadic_midpoint and cps_dyadic_width: (a + b)/2 and b - a, exact, as "m@e" (the coefficient grammar's exact
-   dyadic). */
+   dyadic). An exact value of these three whose integers would need more than 2^31 - 1 limbs (GMP's integer size,
+   about 1.4 x 10^11 bits) is CPS_OUT_OF_RANGE. */
 CPS_API cps_error cps_dyadic_format(cps_dyadic_view x, unsigned digits, char *buffer, size_t size, size_t *length);
 CPS_API cps_error cps_dyadic_rational(cps_dyadic_view x, char *buffer, size_t size, size_t *length);
 CPS_API cps_error cps_dyadic_midpoint(cps_dyadic_view a, cps_dyadic_view b, char *buffer, size_t size, size_t *length);
@@ -109,8 +110,8 @@ typedef struct cps_root_view {
     const char *certificate;
 } cps_root_view;
 
-/* CPS_STOP_ITERATION_BUDGET: the solve made the sweeps cps_options_set_max_iterations
-   allows it; the termination is CPS_WORK_LIMIT. */
+/* CPS_STOP_ITERATION_BUDGET: a solve of the classical or secular method made the sweeps
+   cps_options_set_max_iterations allows it; the termination is CPS_WORK_LIMIT. */
 typedef enum cps_stop_reason {
     CPS_STOP_NONE = 0, CPS_STOP_WORK_BUDGET = 1, CPS_STOP_CELL_BUDGET = 2,
     CPS_STOP_PRECISION = 3, CPS_STOP_CANCELLED = 4, CPS_STOP_INPUT = 5,
@@ -133,7 +134,7 @@ typedef struct cps_component_progress {
 typedef struct cps_statistics {
     size_t size;
     uint64_t work_units;          /* controller work units the call spent, every engine and internal solve included */
-    uint64_t sweeps;              /* sweeps of the simultaneous iterations: what the iteration budget counts */
+    uint64_t sweeps;              /* sweeps of the simultaneous iterations, every solve of the call included */
     uint64_t precision_increases; /* raises of the outer working precision */
     uint64_t final_work_bits;     /* the last outer working precision (cps_result_work_bits) */
     uint64_t highest_work_bits;   /* the highest outer working precision reached */
@@ -143,6 +144,7 @@ typedef struct cps_statistics {
     uint64_t exact_factors;       /* factors produced by exact preparation */
     uint64_t total_ns;            /* wall time of the call, on the solve's monotonic clock */
     uint64_t preparation_ns;      /* wall time of exact preparation, every engine included */
+    uint64_t solve_sweeps;        /* the most sweeps one solve made: what the iteration budget bounds */
 } cps_statistics;
 /* The engines' counters: diagnostics, whose fields may be added, removed or renamed in any release. The size
    protocol is cps_statistics'. Stage times overlap. */
@@ -198,7 +200,9 @@ CPS_API cps_error cps_polynomial_copy(const cps_polynomial *, cps_polynomial **o
 /* Reading a polynomial. cps_polynomial_degree: the highest power whose coefficient is not exactly zero (a ball
    counts as nonzero), -1 for the zero polynomial or NULL. cps_polynomial_get_coefficient: one part of the
    coefficient of x^index (zero beyond the degree) as exact text in the coefficient grammar, so that the text sets
-   the same value again ("p/q", "p", or "m@e" for a binary exponent), into buffer as cps_dyadic_format writes.
+   the same value again ("p/q", "p", or "m@e" for a binary exponent), into buffer as cps_dyadic_format writes. A
+   part whose written-out value would need more than 2^31 - 1 limbs (GMP's integer size; see the arithmetic below)
+   is CPS_OUT_OF_RANGE.
    cps_polynomial_terms: the exponents of the terms (the powers whose coefficients are not exactly zero), ascending,
    at most capacity of them into exponents; *count (if not NULL) receives how many terms there are, so capacity 0
    asks for it. */
@@ -213,7 +217,9 @@ CPS_API cps_error cps_polynomial_terms(const cps_polynomial *, uint64_t *exponen
    Each call makes a new polynomial in *out (NULL on error; destroy it with cps_polynomial_destroy); the operands
    stay unchanged and may be the same object. The arithmetic is exact, over the Gaussian rationals: every
    coefficient of an operand must be exact (a ball coefficient is CPS_INVALID_ARGUMENT), and a coefficient's
-   exponent is expanded as written ("1@1000000" is a million-bit integer). The arithmetic works on the terms: a
+   exponent is expanded as written ("1@1000000" is a million-bit integer); a coefficient whose expansion would need
+   more than 2^31 - 1 limbs (GMP's integer size, counting one bit for each power of two and four for each power of
+   ten) is CPS_OUT_OF_RANGE. The arithmetic works on the terms: a
    product (or a step of a power) pairs terms when that pairs no more of them than the dense result has
    coefficients, and is dense otherwise, so (x^1000000 + 1)^2 stays three terms. A result whose degree exceeds
    2^63 - 1 is CPS_OUT_OF_RANGE. Expanding a product or a recurrence gives up the structure the program route uses
@@ -278,9 +284,9 @@ CPS_API cps_error cps_solve_secular(const cps_secular *, const cps_options *, cp
    CPS_ZERO_POLYNOMIAL for a program that computes zero,
    CPS_INDETERMINATE_DEGREE when its leading terms cancel beyond what the
    library resolves, CPS_UNSUPPORTED_QUERY with CPS_STOP_INPUT when its length
-   or storage exceeds the resource limits; a nonzero constant is answered as
-   degree 0 with no roots. Budgets, cancellation and the iteration budget are
-   as for coefficients. */
+   or storage exceeds the resource limits or its degree exceeds 2^63 - 1; a
+   nonzero constant is answered as degree 0 with no roots. Budgets,
+   cancellation and the iteration budget are as for coefficients. */
 CPS_API cps_error cps_program_create(cps_program **out);
 CPS_API void cps_program_destroy(cps_program *);
 CPS_API cps_error cps_program_variable(cps_program *, uint64_t *out);
@@ -363,23 +369,30 @@ CPS_API cps_error cps_options_set_goal(cps_options *, int goal);
    A real-only query with this goal, or a forced method with it on coefficient
    input, is a usage error (CPS_INVALID_ARGUMENT from the solve). */
 CPS_API cps_error cps_options_set_cluster_radius(cps_options *, const char *radius);
-/* The iteration budget of a solve: at most this many sweeps of the
-   simultaneous iterations (the Aberth and secular packets of the classical and
-   secular methods, at every precision, the binary64 ones included), counted by
-   cps_statistics.sweeps. Zero, the default, sets no limit. When the
-   budget is spent the solve returns its last certified cover with termination
-   CPS_WORK_LIMIT and stop reason CPS_STOP_ITERATION_BUDGET. The value changes no
-   engine's own packet lengths.
+/* The iteration budget: at most this many sweeps of the simultaneous
+   iterations (the Aberth and secular packets, at every precision, the binary64
+   ones included) in each solve of the classical or secular method that the
+   call makes. Each of these is one solve with the whole budget: the method's
+   own solve (forced, or Auto's route); the secular method's solve of an input
+   the piecewise method hands on; the solve of each factor where the input is
+   split into factors that take routes of their own; and the certificate
+   attempt's binary64 packet, on the input or on such a factor. A solve's own
+   retries, refinements and nested local solves share its budget, and so do the
+   real-only route's solves at doubled accuracy and the parts of a program's
+   solve. A call that makes several solves may make more sweeps in all.
+   cps_statistics.solve_sweeps is the most one solve made, at most the budget;
+   cps_statistics.sweeps counts every sweep of the call. Zero, the default, sets
+   no limit. When a solve spends its budget the call returns its last certified
+   cover with termination CPS_WORK_LIMIT and stop reason CPS_STOP_ITERATION_BUDGET.
+   The value changes no engine's own packet lengths.
    Not under the budget: Subdivision (the complete method a solve hands a
-   factor to) and the real engine's exact isolation, which make no sweeps (a
-   real-only query on exact real input is answered by the complex methods,
-   whose sweeps are under the budget, or by the piecewise method's axis
-   charts, which are not), and the piecewise
-   method's own work (its solves of small local models do appear in
-   cps_statistics.sweeps, but they are not sweeps of the input). Their limits are
-   the work and cell budgets, the time limit and the cancellation token. A solve the
-   piecewise method hands to the secular method is under the budget from there
-   on. This is not a time bound: use the time limit for a deadline. */
+   factor to) and the real engine's exact isolation, which make no sweeps; the
+   real-only route's attempts (the sparse recursion and the axis charts); and
+   the piecewise method's own work, its solves of small local models and its
+   small-factor finisher included (their sweeps appear in cps_statistics.sweeps,
+   not in solve_sweeps). Their limits, and the whole call's, are the work and
+   cell budgets, the time limit and the cancellation token. This is not a time
+   bound: use the time limit for a deadline. */
 CPS_API cps_error cps_options_set_max_iterations(cps_options *, uint64_t sweeps);
 /* The search budget's defaults: the work units and live cells a solve may use when the caller sets none
    (cps_options_set_work_budget and cps_options_set_live_cells below). */
@@ -500,16 +513,18 @@ CPS_API int cps_result_preparation_limited(const cps_result *);
 /* Facts about the solve (the diagnostics may repeat them as text; these getters are the reference).
    cps_result_sufficient_work_bits: 0 unless the solve stopped at its precision cap (CPS_PRECISION_LIMIT with
    CPS_STOP_PRECISION) on exact real input, whose distinct factors are then integer polynomials; then
-   2 (separation bits + size bits + requested bits) from Mahler's root-separation bound, a cap at which the roots
-   can be isolated at the requested precision (a bound, not a promise that a solve under it meets its goal within
-   its other budgets). NULL: 0.
+   2 (separation bits + size bits + requested bits) from Mahler's root-separation bound on the square-free part in x
+   (a root at zero and powers x^k included), a cap at which the roots can be isolated at the requested precision (a
+   bound, not a promise that a solve under it meets its goal within its other budgets); still 0 where that product
+   would exceed the exact storage limit (cps_options_set_resource_limits). NULL: 0.
    cps_result_squarefree: PROVED, every root is simple; DISPROVED, a root of multiplicity above one is proved;
    UNKNOWN, neither (also where exact preparation was limited, or on ball input). A program's verdict comes from
    its image modulo a word-size prime, so it is PROVED or UNKNOWN. NULL: UNKNOWN.
    cps_result_handoff: the piecewise method, forced or chosen by Auto, handed the solve to the secular method within
-   the call, and why: it spent more than a global solve's predicted cost (REGIME_EXIT), its storage was refused
-   (STORAGE), the coefficients' exponents exceed its working range (RANGE), or it reached its precision budget
-   (PRECISION); the answer then comes from the secular method. NULL: NONE. */
+   the call, and why: it spent more than a global solve's predicted cost, or, chosen by Auto, a round of it from the
+   second on found no root the round before had not (REGIME_EXIT), its storage was refused (STORAGE), the
+   coefficients' exponents exceed its working range (RANGE), or it reached its precision budget (PRECISION); the
+   answer then comes from the secular method. NULL: NONE. */
 typedef enum cps_squarefree { CPS_SQUAREFREE_UNKNOWN = 0, CPS_SQUAREFREE_PROVED = 1, CPS_SQUAREFREE_DISPROVED = 2 } cps_squarefree;
 typedef enum cps_handoff {
     CPS_HANDOFF_NONE = 0, CPS_HANDOFF_REGIME_EXIT = 1, CPS_HANDOFF_STORAGE = 2, CPS_HANDOFF_RANGE = 3,

@@ -72,7 +72,8 @@ uint64_t add_exponents(uint64_t a, uint64_t b) {
     return a + b;
 }
 // A number's exact value. The arithmetic expands exponents as written ("1@1000000" is a million-bit number), as an
-// exact product must; an exponent beyond FLINT's word cannot be expanded at all.
+// exact product must; a value no GMP integer can hold (resources::representable_integer_bits, which
+// Number::rational_with_budget applies whatever the budget) cannot be expanded at all.
 void exact(fmpq_t out, const Number &n) {
     uint64_t budget = UINT64_MAX;
     if (!n.rational_with_budget(out, budget, true))

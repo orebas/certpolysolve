@@ -132,7 +132,7 @@ What a box holds (`certpolysolve::Root`):
 
 | Field | Meaning |
 |---|---|
-| `box` | The box: `box.real` and `box.imag`, intervals with exact ends `lo` and `hi` (`certpolysolve::Dyadic`, numbers m · 2^e). Ends compare exactly with each other, with integers and with doubles; `to_double(Rounding::down)` and `to_double(Rounding::up)` round them outward; `to_string()` writes one as an exact fraction and `format(n)` with n digits. An interval's `mid()` and `width()` are exact too. |
+| `box` | The box: `box.real` and `box.imag`, intervals with exact ends `lo` and `hi` (`certpolysolve::Dyadic`, numbers m · 2^e). Ends compare exactly with each other, with integers and with doubles; `to_double(Rounding::down)` and `to_double(Rounding::up)` round them outward; `to_string()` writes one as an exact fraction (as `m@e` where its integers are too large to write) and `format(n)` with n digits. An interval's `mid()` and `width()` are exact too. |
 | `value` | The root as a `std::complex<double>`, where the answer gives one (a `std::optional`): set when the result is complete with its goal met and the box holds one root of proved multiplicity; empty after a stop, for an unresolved cluster and for an isolation answer. The C call `cps_result_get_approximation` gives the same number. |
 | `centre()` | The box's centre as a `std::complex<double>`, for any box: what printing shows. Where `value` is set, the two are equal. |
 | `count` | How many roots are in the box, counted with multiplicity. Always proved. |

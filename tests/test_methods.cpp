@@ -124,11 +124,12 @@ static void piecewise_hands_off_budget_stops() {
     std::vector<Complex> known;
     for (int k = 1; k <= 20; ++k) known.emplace_back(k);
     const auto p = input(from_roots(known));
-    // At 128 bits the cap is below piecewise's first working precision (149
-    // for 53 bits): it refuses before any work and secular finishes. At 160
-    // bits the ladder's last rung is cut to the cap (queue item 3.2) and
-    // piecewise finishes there itself.
-    for (const uint64_t cap : {128u, 160u}) {
+    // At 127 bits the cap is below piecewise's first working precision (128
+    // for 53 bits, piecewise_rung_precision): it refuses before any work and
+    // secular finishes. At 128 bits the first rung is the cap; at 160 bits the
+    // ladder's last rung is cut to the cap (queue item 3.2); piecewise
+    // finishes at either itself.
+    for (const uint64_t cap : {127u, 128u, 160u}) {
         certpolysolve::Options o;
         o.method = certpolysolve::Method::piecewise;
         o.goal = certpolysolve::Goal::approximation();
@@ -136,8 +137,8 @@ static void piecewise_hands_off_budget_stops() {
         o.max_bits = cap;
         const auto result = certpolysolve::solve(p, o);
         const bool handed = result.message().find("piecewise precision budget to secular") != std::string::npos;
-        require(result.goal_met() && handed == (cap == 128),
-                cap == 128 ? "piecewise did not hand its precision budget to secular"
+        require(result.goal_met() && handed == (cap == 127),
+                cap == 127 ? "piecewise did not hand its precision budget to secular"
                            : "piecewise did not finish at a cap its ladder can reach");
         verify(result, known, 53);
         // The call's work budget is charged once across the handoff.

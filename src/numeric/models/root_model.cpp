@@ -11,17 +11,19 @@ std::optional<RealBall> local_omitted_band_bound(const RootModel &model, const a
     if (!model.error_envelope || !acb_is_finite(rectangle)) return std::nullopt;
     const auto &envelope = *model.error_envelope;
     const slong degree = envelope.degree();
-    if (model.lower_index < 0 || model.upper_index < model.lower_index || model.upper_index > degree)
+    const slong divisor = model.divisor_index();
+    if (model.lower_index < 0 || model.upper_index < model.lower_index || model.upper_index > degree ||
+        divisor < model.lower_index || divisor > model.upper_index)
         return std::nullopt;
     Float lower, upper;
     acb_get_abs_lbound_arf(lower.value(), rectangle, 96);
     acb_get_abs_ubound_arf(upper.value(), rectangle, 96);
-    if (model.lower_index && arf_sgn(lower.value()) <= 0) return std::nullopt;
+    if (divisor && arf_sgn(lower.value()) <= 0) return std::nullopt;
     RealBall lower_radius, upper_radius, bound, part;
     arb_set_arf(lower_radius.value(), lower.value());
     arb_set_arf(upper_radius.value(), upper.value());
-    envelope.bound(bound.value(), 0, model.lower_index - 1, lower_radius.value(), model.lower_index, model.scale);
-    envelope.bound(part.value(), model.upper_index + 1, degree, upper_radius.value(), model.lower_index, model.scale);
+    envelope.bound(bound.value(), 0, model.lower_index - 1, lower_radius.value(), divisor, model.scale);
+    envelope.bound(part.value(), model.upper_index + 1, degree, upper_radius.value(), divisor, model.scale);
     arb_add(bound.value(), bound.value(), part.value(), 96);
     if (!arb_is_finite(bound.value())) return std::nullopt;
     return bound;

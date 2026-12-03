@@ -24,9 +24,10 @@
 // finished factors' covers overlap, advance raises the accuracy goal of the wider region's factor: its separation_bits
 // become the larger of 16 bits more and the goal's bits plus twice their old value. A full pass of finished or blocked
 // factors ends the call with stall_reason (iteration budget, then cells, precision, input); a precision stop on integer
-// factors reports the cap Mahler's bound shows sufficient (separation_bound). At a stop short of the goal that is not a
-// cancellation, a factor that has had no step yet contributes its stop cover (stop_cover: complete_cover_at_stop on
-// its own polynomial in x) and aggregate publishes the factors' covers, as piecewise completes an unfinished factor.
+// factors reports the cap Mahler's bound shows sufficient (square_free_separation_bound). At a stop short of the goal
+// that is not a cancellation, a factor that has had no step yet contributes its stop cover (stop_cover:
+// complete_cover_at_stop on its own polynomial in x) and aggregate publishes the factors' covers, as piecewise
+// completes an unfinished factor.
 //
 // native_advance (solver_native.cpp) runs SecularRefinement on a SecularSource seeded at the poles and falls back to
 // the coefficients (secular_polynomial) at its precision stop. ProgramRouteState (solver_program.cpp) proves the
@@ -326,17 +327,41 @@ void SolveState::Impl::preprocess(const cps_options &o) {
     const ulong source_power = composed ? composed->power : 1;
     const std::span<const Coefficient> preparation =
         composed ? std::span<const Coefficient>(composed->polynomial.coefficients) : nonzero;
+    // A preparation made before this state for this input (prepared_before): each of its products stands for the
+    // identical call below, made on the same coefficients under the same options, so the factors prepared here are
+    // the same. Only where it set the same zero roots apart and prepared in the same power of x as this recipe does
+    // (otherwise its products are another polynomial's, and every call is made here); and not under a trace, which
+    // must see every call. Its time counts as preprocessing. It is used once.
+    PreparationProducts *made = nullptr;
+    if (prepared_before) {
+        result.statistics.preprocessing_ns += prepared_before_ns;
+        prepared_before_ns = 0;
+        if (!policy.trace && !o.real_only && prepared_before->zero_order == zeros &&
+            prepared_before->products.power == source_power)
+            made = &prepared_before->products;
+    }
+    const auto prove = [&] {
+        if (made && made->proof) return *std::exchange(made->proof, std::nullopt);
+        return squarefree_modular(preparation, o);
+    };
     IntegerPolynomial exact;
     PreparationDiagnostic diagnostic;
     const auto import_started = std::chrono::steady_clock::now();
-    const bool imported = streamed_real_polynomial(exact, preparation, o, &diagnostic);
+    bool imported = false;
+    if (made && made->imported) {
+        imported = *made->imported;
+        exact = std::move(made->import);
+        diagnostic = made->import_diagnostic;
+    } else {
+        imported = streamed_real_polynomial(exact, preparation, o, &diagnostic);
+    }
     // The modular square-free proof first (S8's B2), the proof piecewise and the selector's admission run: when it
     // proves q square-free, q's one factor is the import's primitive part with a positive leading coefficient, the
     // factor FLINT's square-free factorisation returns for a square-free input, and FLINT is not called. Any other
     // outcome says nothing about q, and FLINT decides as before.
     bool proved_squarefree = false;
     if (imported && preparation.size() >= 2) {
-        const auto proof = squarefree_modular(preparation, o);
+        const auto proof = prove();
         if (proof == ModularSquarefreeResult::Cancelled) {
             cancel_observed = true;
             return;
@@ -351,7 +376,7 @@ void SolveState::Impl::preprocess(const cps_options &o) {
     if (!imported && preparation.size() >= 2 && o.exact_storage_limit() &&
         std::all_of(preparation.begin(), preparation.end(),
                     [](const Coefficient &c) { return c.exact() && c.is_real(); })) {
-        const auto proof = squarefree_modular(preparation, o);
+        const auto proof = prove();
         if (proof == ModularSquarefreeResult::Cancelled) {
             cancel_observed = true;
             return;
@@ -373,6 +398,8 @@ void SolveState::Impl::preprocess(const cps_options &o) {
         if (proved_squarefree) {
             found.emplace_back();
             fmpz_poly_primitive_part(found.back().polynomial.value(), exact.value());
+        } else if (made && made->integer_factors) {
+            found = std::move(*made->integer_factors);
         } else {
             found = squarefree_factors(exact);
         }
@@ -397,7 +424,12 @@ void SolveState::Impl::preprocess(const cps_options &o) {
                             factor_started, prepared.size());
         preprocessing_status = "budgeted exact real squarefree preprocessing";
     } else if (!o.real_only) {
-        auto decomposition = exact_complex_factors(preparation, o, &policy);
+        // Where the preparation made before has the proof's verdict on these coefficients and no decomposition (a
+        // proved Gaussian input), the verdict goes in for the split prime's test, which is that same call.
+        auto decomposition = made && made->gaussian
+                                 ? std::move(*made->gaussian)
+                                 : exact_complex_factors(preparation, o, &policy,
+                                                         made ? made->proof : std::optional<ModularSquarefreeResult>());
         if (decomposition.cancelled) {
             cancel_observed = true;
             return;
@@ -498,6 +530,7 @@ void SolveState::Impl::preprocess(const cps_options &o) {
         settings.heuristic_budget = &*heuristic_budget;
     }
     result.squarefree = squarefree_verdict(factors, zero_order);
+    prepared_before.reset();
     preprocessed = true;
     if (factors.empty())
         aggregate();
@@ -828,6 +861,18 @@ cps_stop_reason SolveState::Impl::subdivision_step(FactorState &f, const cps_opt
         // Reopen the owned isolating geometry, keeping certificates and
         // component precision. No new Cauchy start or exact preparation.
         f.search->reopen(factor_options(f, settings));
+    }
+    // Isolation first serves a caller who wants individual roots, and gives a counted caller individual roots where
+    // the precision cap allows. Where the cap stops isolation, a counted goal (approximation, cluster radius) can still
+    // be met by a narrow counted region: the stage ends and the same geometry continues toward the caller's own goal.
+    // Until 29 November 2026 the solve stopped there: two roots 2^-200 apart stopped a 53-bit counted solve at a 256-bit
+    // cap, where serving the counted goal finishes at that cap (code review of 22 November 2026, S2).
+    if ((policy.prepared_subdivision || f.complete_fallback) && !f.subdivision_isolated &&
+        o.goal == CPS_ROOT_ISOLATION && reason == CPS_STOP_PRECISION &&
+        (settings.goal == CPS_ROOT_APPROXIMATION || settings.goal == CPS_CLUSTER_RADIUS)) {
+        f.subdivision_isolated = true;
+        f.search->reopen(factor_options(f, settings));
+        return CPS_STOP_NONE;
     }
     return reason;
 }
@@ -1431,12 +1476,22 @@ cps_stop_reason SolveState::Impl::candidate_step(FactorState &f, const cps_optio
                 // Its accuracy is heuristic; the shifted coefficients are
                 // exact and the final enclosures are translated outward.
                 round_center(target.value(), heuristics::initial_center_bits);
+                // A part too small for the plain rule to gain by is zero, as in the secular recipe's first centring
+                // (prepare_secular_center): a part at an input's noise would give the centre its own long denominator.
+                for (arb_ptr part : {acb_realref(target.value()), acb_imagref(target.value())})
+                    if (!arf_is_zero(arb_midref(part)) &&
+                        arf_abs_bound_lt_2exp_si(arb_midref(part)) + 2 +
+                                static_cast<slong>(FLINT_BIT_COUNT(static_cast<ulong>(n + 1))) <= 0)
+                        arb_zero(part);
             } else if (f.candidates.unresolved_count >= 2 &&
                        f.candidates.unresolved_count < acb_poly_degree(p.value()) &&
                        acb_is_finite(f.candidates.unresolved_center.value())) {
                 acb_add(target.value(), old_center.value(), f.candidates.unresolved_center.value(),
                         static_cast<slong>(
                             std::min<uint64_t>(heuristics::global_centering_bits, f.precision / 2)));
+                // No finer than 2^-recenter_spread_bits of the unresolved group's spread (heuristics.hpp).
+                round_center_to_spread(target.value(), f.candidates.unresolved_spread_log2,
+                                       heuristics::recenter_spread_bits);
             } else
                 acb_set(target.value(), old_center.value());
             if (f.kind == FactorState::Real)
@@ -1468,6 +1523,29 @@ cps_stop_reason SolveState::Impl::candidate_step(FactorState &f, const cps_optio
                             predicted_refusal = before - *floor_height <
                                                 static_cast<slong>(FLINT_BIT_COUNT(static_cast<ulong>(degree)));
                         }
+                    // The same from the coefficients where the factor is largest, real or Gaussian
+                    // (dominant_coefficients, translate_lower_bounds), where the constant term did not decide.
+                    bool predicted_by_translate = false;
+                    if (adaptive && !f.have_center && !predicted_refusal) {
+                        const bool real = f.kind == FactorState::Real;
+                        const auto which = dominant_coefficients(
+                            real ? height_profile(f.integer.value()) : height_profile(f.gaussian), 0, !real);
+                        const auto bounds =
+                            real ? translate_lower_bounds(f.integer.value(), proposed.real.value(), which,
+                                                          heuristics::centering_preview_bits)
+                                 : translate_lower_bounds(f.gaussian, proposed, which,
+                                                          heuristics::centering_preview_bits);
+                        if (bounds && bounds->height_floor() != TranslateLowerBounds::none) {
+                            if (real) {
+                                const slong before = FLINT_ABS(fmpz_poly_max_bits(f.integer.value())) -
+                                                     static_cast<slong>(fmpz_bits(fmpz_poly_lead(f.integer.value())));
+                                predicted_by_translate = before - bounds->height_floor() <
+                                                         static_cast<slong>(FLINT_BIT_COUNT(static_cast<ulong>(degree)));
+                            } else
+                                predicted_by_translate = gaussian_translate_cannot_improve_height(*bounds);
+                        }
+                        predicted_refusal = predicted_by_translate;
+                    }
                     bool success = !predicted_refusal &&
                         (f.kind == FactorState::Real
                             ? center_integer(shifted.value(), f.integer.value(), proposed.real.value(),
@@ -1492,7 +1570,8 @@ cps_stop_reason SolveState::Impl::candidate_step(FactorState &f, const cps_optio
                     if (converted)
                         diagnostic.reason = success ? "centering-selected" : "centering-no-height-improvement";
                     else if (predicted_refusal)
-                        diagnostic.reason = "centering-constant-term-bound";
+                        diagnostic.reason = predicted_by_translate ? "centering-translate-bound"
+                                                                   : "centering-constant-term-bound";
                     else if (f.kind != FactorState::Real)
                         diagnostic.reason = "gaussian-centering-unavailable";
                     diagnostic.accepted = success;
@@ -1661,10 +1740,37 @@ SolveState::SolveState(const DensePolynomial &p, EnginePolicy policy)
     : impl_(std::make_unique<Impl>(p, policy)) {}
 SolveState::SolveState(DensePolynomial &&p, EnginePolicy policy)
     : impl_(std::make_unique<Impl>(std::move(p), policy)) {}
+SolveState::SolveState(CertifiedHandoff &&handoff, EnginePolicy policy)
+    : impl_(std::make_unique<Impl>(std::move(handoff.input_), policy)) {
+    impl_->handoff_factors = std::move(handoff.factors_);
+    impl_->handoff_previous = std::move(handoff.previous_);
+}
+SolveState::SolveState(PreparedInput &&prepared, EnginePolicy policy)
+    : impl_(std::make_unique<Impl>(std::move(prepared.input_), policy)) {
+    impl_->prepared_before = std::move(prepared.preparation_);
+    impl_->prepared_before_ns = prepared.elapsed_ns_;
+}
 SolveState::SolveState(const cps_secular &p, EnginePolicy policy) : impl_(std::make_unique<Impl>(p, policy)) {}
 SolveState::SolveState(const cps_program &p, EnginePolicy policy) : impl_(std::make_unique<Impl>(p, policy)) {}
 SolveState::~SolveState() = default;
-cps_result SolveState::advance(const cps_options *options) { return impl_->advance(options); }
+cps_result SolveState::advance(const cps_options *options) {
+    auto answer = impl_->advance(options);
+    // One solve under the iteration budget (cps_options::max_iterations bounds each solve): its sweeps, nested
+    // solves of its own included, are what the budget counted.
+    answer.progress.solve_sweeps = std::max(answer.progress.solve_sweeps, answer.statistics_v3.candidate_sweeps);
+    if (impl_->handoff_previous) {
+        auto publication = impl_->settings;
+        // Restore the synchronous cancellation borrow for final publication;
+        // stored settings deliberately do not retain it beyond the call.
+        publication.cancel = options ? options->cancel : nullptr;
+        publication.cancel_data = options ? options->cancel_data : nullptr;
+        impl_->publish_handoff_certificates(answer, publication);
+    }
+    return answer;
+}
+const CertificateHandoffStatistics &SolveState::certificate_handoff_statistics() const {
+    return impl_->handoff_statistics;
+}
 void SolveState::hint_real_line_seeds(RealLineSeedHint &&hint) { impl_->real_line_hint = std::move(hint); }
 std::optional<PreparedStructure> SolveState::prepared_structure() const {
     if (!impl_->preprocessed) return std::nullopt;

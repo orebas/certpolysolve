@@ -43,6 +43,7 @@ inline constexpr slong certificate_jet_order = 3, guard_jet_order = 16;
 // third of a one-shot degree-8 solve of a rounded double root; dev/docs/easy-panel-rerun-20261027.md). arb_mul_ui and
 // arb_mul_fmpz of the same value give the same ball: both multiply by the exact arf of it (FLINT 3.6, arb/mul.c).
 inline constexpr slong word_binomial_degree = 66;
+static_assert(FLINT_BITS == 64, "word_binomial_degree is chosen for 64-bit words and fmpz's 62-bit small values");
 inline uint128 word_binomial(ulong n, ulong m) {
     if (m > n) return 0;  // as fmpz_bin_uiui
     uint128 c = 1;
@@ -53,13 +54,19 @@ inline uint128 word_binomial(ulong n, ulong m) {
 // five guard bits, or an eighth of the absolute tolerance where that is larger; the certificate attempt's too
 // (certificate_attempt.cpp).
 void goal_half_width(arb_t radius, const acb_t center, const cps_options &options, slong precision);
+// Optional negative evidence: the same-enclosure predicate cannot certify an
+// omitted Taylor order on the first domain-valid rectangle or any later shrink.
+// Uses lower-term non-dominance or the unchanged constant's upper enclosure.
+// This does not rule out a longer jet tightening the bound for an order already tested.
+// model_shortfall_bits receives the existing finite model-remainder shortfall, or zero if unavailable.
 bool certify_root_model(Root &, const RootModel &, const acb_t local_point, const cps_options &,
                         slong precision, ChartFailure *failure = nullptr,
                         ChartCertificateStatistics *statistics = nullptr,
                         double *correction_log2 = nullptr,
                         ChartCertificateDiagnostic *diagnostic = nullptr,
                         slong experimental_jet_order = 0, bool defer_guard_jet = false,
-                        ChartCertificateWork *work = nullptr, CertificateJet *shared_jet = nullptr);
+                        ChartCertificateWork *work = nullptr, CertificateJet *shared_jet = nullptr,
+                        bool *higher_orders_impossible = nullptr, uint64_t *model_shortfall_bits = nullptr);
 // A disk count only guides candidate work. Exported rectangles need their own
 // certificate. An empty optional is inconclusive, not a zero count.
 std::optional<uint64_t> count_root_model(const RootModel &, slong precision);

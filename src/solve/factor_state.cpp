@@ -14,19 +14,23 @@
 // least halves the geometric mean of the root distances: their product is the modulus of the constant coefficient over
 // the leading one, so the exact test is |q(t)| 2^n <= |q(0)|. Only candidate coordinates change; certificates remain
 // exact. separation_bound gives Mahler's bound on root separation and Cauchy's on root size, from bit lengths, for an
-// integer polynomial of degree 2 or more.
+// integer polynomial of degree 2 or more; square_free_separation_bound gives it for the square-free part in x of a
+// precision stop's factors (each power composite inflated, x for a root at zero), within the exact storage limit.
 //
 // State: none here. The centring writes the FactorState it is passed (centre, centred polynomials, candidate centres),
 // one per factor, owned by SolveState::Impl; the enclosers keep their own or shared copies of its polynomial.
 // Entry points, all called from solver.cpp only: observe_preparation (preprocess, factor_step); prepare_secular_center
 // (factor_step, before a dense factor's secular stage is built); refine_center (factor_step's classical centring, and
-// prepare_secular_center); the enclosers and attach_origin (factor_step's sources); separation_bound (advance).
+// prepare_secular_center); the enclosers and attach_origin (factor_step's sources); square_free_separation_bound
+// (describe_coefficient_query, solver_advance.cpp), which calls separation_bound.
 // Not here: shifts and height estimates (centering.cpp); the flags' settings (maintained_method_policy, session.cpp).
 // Design notes: docs/equivalence-screen-findings-20260928.md (section B, the refinement),
 // docs/selector-campaign-20260928.md (scale-invariant centering), docs/api.md (sufficient_work_bits).
 #include "solve/factor_state.hpp"
 #include "numeric/exact/centering.hpp"
 #include "core/telemetry.hpp"
+#include <algorithm>
+#include <bit>
 
 namespace certpolysolve::detail {
 void observe_preparation(const EnginePolicy &policy, const char *stage,
@@ -57,6 +61,35 @@ std::optional<SeparationBound> separation_bound(const fmpz_poly_t p) {
     // |a_i / a_n| < 2^(height - bits(a_n) + 1), so a root is below 2^(height - bits(a_n) + 2).
     const uint64_t lead = fmpz_bits(p->coeffs + n);
     return SeparationBound{static_cast<uint64_t>(std::ceil(separation)), height + 2 - std::min(height + 1, lead)};
+}
+std::optional<SeparationBound> square_free_separation_bound(const std::vector<std::unique_ptr<FactorState>> &factors,
+                                                            uint64_t zero_order, uint64_t storage_bits) {
+    if (factors.empty() ||
+        !std::all_of(factors.begin(), factors.end(), [](const auto &f) { return f->kind == FactorState::Real; }))
+        return std::nullopt;
+    // The product's storage before it is formed: its coefficients' count times their bits (at least a word each),
+    // these at most the sum of the factors' heights and length bits, since |f g|_inf <= |f|_1 |g|_inf and
+    // |f|_1 < (n + 1) 2^h; an inflation adds zeros, not bits.
+    uint64_t degree = zero_order ? 1 : 0, height = 0;
+    for (const auto &f : factors) {
+        const auto n = static_cast<uint64_t>(std::max<slong>(0, fmpz_poly_degree(f->integer.value())));
+        degree = resources::add(degree, resources::multiply(n, f->power));
+        const auto bits = static_cast<uint64_t>(std::abs(fmpz_poly_max_bits(f->integer.value())));
+        height = resources::add(height, resources::add(bits, static_cast<uint64_t>(std::bit_width(n + 1))));
+    }
+    const uint64_t estimate =
+        resources::multiply(resources::add(degree, 1), std::max<uint64_t>(FLINT_BITS, resources::add(height, 1)));
+    if (estimate == resources::unlimited || estimate > storage_bits)
+        return std::nullopt;
+    IntegerPolynomial product, factor;
+    fmpz_poly_one(product.value());
+    if (zero_order)
+        fmpz_poly_shift_left(product.value(), product.value(), 1); // the root 0, once: the square-free part
+    for (const auto &f : factors) {
+        fmpz_poly_inflate(factor.value(), f->integer.value(), f->power);
+        fmpz_poly_mul(product.value(), product.value(), factor.value());
+    }
+    return separation_bound(product.value());
 }
 namespace {
 // Exact |q(t)|^2 for a Gaussian-rational polynomial q, by Horner's rule.
@@ -264,6 +297,18 @@ void prepare_secular_center(FactorState &factor, const acb_poly_t polynomial,
     // the scale-invariant route at its root scale.
     bool plain_futile = false, scaled_futile = false;
     if (policy.scale_invariant_centering) {
+        // A part of the centre that is itself too small to gain, by the test below applied to that part alone, is
+        // zero. Each part is rounded to its own initial_center_bits (round_center), so a part at the size of an
+        // input's noise (2^-760 beside a part near 1) would give the centre a 769-bit denominator, and the exact
+        // translate about degree x 769 bits a coefficient, for a move in that part that changes no height (1 December
+        // 2026: 131 s of the corpus's time, in 24 first centrings). The other part then decides alone.
+        for (arb_ptr part : {acb_realref(target.value()), acb_imagref(target.value())}) {
+            if (arf_is_zero(arb_midref(part))) continue;
+            const slong part_limit = arf_abs_bound_lt_2exp_si(arb_midref(part)) + 2 +
+                                     static_cast<slong>(FLINT_BIT_COUNT(static_cast<ulong>(degree + 1)));
+            if ((!plain_admits || part_limit <= 0) && (!scaled_admits || static_cast<double>(part_limit) <= scale))
+                arb_zero(part);
+        }
         slong center_bits = WORD_MIN / 2; // |c| < 2^(center_bits + 1), from the larger part
         for (const arf_struct *part : {arb_midref(acb_realref(target.value())), arb_midref(acb_imagref(target.value()))})
             if (!arf_is_zero(part)) center_bits = std::max(center_bits, arf_abs_bound_lt_2exp_si(part));
@@ -303,6 +348,42 @@ void prepare_secular_center(FactorState &factor, const acb_poly_t polynomial,
             if ((!plain_admits || plain_futile || plain_cannot) && (!scaled_admits || scaled_futile || scaled_cannot)) {
                 PreparationDiagnostic diagnostic;
                 diagnostic.reason = "centering-constant-term-bound";
+                observe_preparation(policy, "exact-centering", diagnostic, options.exact_budget,
+                                    std::chrono::steady_clock::now(), resources::nonnegative(degree));
+                return;
+            }
+        }
+    }
+    // The same prediction from the coefficients where p is largest (dominant_coefficients), real or Gaussian, each
+    // by one ball sum of at most degree terms (translate_lower_bounds): the exact translate costs about degree^2 x
+    // the centre's denominator bits, in storage and in FLINT's work on it, and is thrown away when the rules refuse
+    // it (a centre of 2^-11 at degree 16,384: 5 GB and half of the solve, 1 December 2026). The plain rule cannot
+    // select when the translate's height floor leaves less than required_gain (the Gaussian one by its own
+    // comparison, gaussian_translate_cannot_improve_height), nor the scale-invariant one when the floor at the root
+    // scale does; its second condition, the excess at other scales, is not predicted. Every translate refused here
+    // would be refused by the same rules after its construction, so only the time and the memory change. The
+    // prediction's time is counted with the shift's. A translate that the rules keep is always built: the bounds
+    // are lower bounds, and where a ball contains zero there is none.
+    {
+        StageTimer preview(statistics.taylor_shift_ns);
+        if (before.bits.empty())
+            before = real ? height_profile(factor.integer.value()) : height_profile(factor.gaussian);
+        // A real factor's constant term was bounded just above.
+        const auto which = dominant_coefficients(before, scale, !real);
+        const auto bounds = real ? translate_lower_bounds(factor.integer.value(), center.real.value(), which,
+                                                          heuristics::centering_preview_bits)
+                                 : translate_lower_bounds(factor.gaussian, center, which,
+                                                          heuristics::centering_preview_bits);
+        if (bounds && bounds->height_floor() != TranslateLowerBounds::none) {
+            const bool plain_cannot =
+                real ? height(factor.integer.value()) - bounds->height_floor() < required_gain
+                     : gaussian_translate_cannot_improve_height(*bounds);
+            const double scaled_rounding = 1;
+            const bool scaled_cannot = !policy.scale_invariant_centering ||
+                before_height - bounds->height_floor_at(scale) < static_cast<double>(required_gain) - scaled_rounding;
+            if ((!plain_admits || plain_futile || plain_cannot) && (!scaled_admits || scaled_futile || scaled_cannot)) {
+                PreparationDiagnostic diagnostic;
+                diagnostic.reason = "centering-translate-bound";
                 observe_preparation(policy, "exact-centering", diagnostic, options.exact_budget,
                                     std::chrono::steady_clock::now(), resources::nonnegative(degree));
                 return;

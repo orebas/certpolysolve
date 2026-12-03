@@ -103,6 +103,29 @@ void zero_roots_apart() {
             }
 }
 
+// A nonzero root next to the exact zero root (code review of 22 November 2026, S3): x (2^60 x^2 - 2^61 x + 1), whose
+// quadratic factor has a root near 2^-61 and one near 2. Its region for the small root can meet the factor's own goal
+// while it still contains 0; it then merges with the point 0 into one counted region, which fails the accuracy goal.
+// The driver must keep refining that factor until the two separate. Until 29 November 2026 the forced methods (no
+// heuristic budget, no prepared subdivision) left the point 0 out of the overlap test and stopped short of the goal
+// with no stop reason; Auto's closed form was right. Checked with and without an absolute tolerance.
+void root_next_to_zero() {
+    const ComplexPolynomial p{Complex(Rational(0), Rational(0)), Complex(Rational(1), Rational(0)),
+                              Complex(-power2(61), Rational(0)), Complex(power2(60), Rational(0))};
+    const Case c{"x (2^60 x^2 - 2^61 x + 1)", p, 3, 1};
+    for (const bool tolerance : {false, true})
+        for (const certpolysolve::Method method : {certpolysolve::Method::classical, certpolysolve::Method::secular,
+                                                   certpolysolve::Method::automatic}) {
+            certpolysolve::Options options;
+            options.method = method;
+            options.goal = certpolysolve::Goal::accuracy();
+            if (tolerance) options.absolute_tolerance = certpolysolve::Number("1/1024");
+            const std::string what = c.name + (tolerance ? ", tolerance 2^-10" : "") + ", method " +
+                                     std::to_string(static_cast<int>(method));
+            check(c, certpolysolve::solve(input(c.polynomial), options), what, true);
+        }
+}
+
 // The preparation stage the trace reports for the global driver's factorisation ("exact-squarefree"): its reason.
 std::vector<std::string> preparation_reasons;
 std::vector<std::string> traced_preparation(const ComplexPolynomial &p) {
@@ -153,6 +176,7 @@ int main() {
     certpolysolve::ThreadScope lifetime;
     try {
         zero_roots_apart();
+        root_next_to_zero();
         modular_proof_first();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

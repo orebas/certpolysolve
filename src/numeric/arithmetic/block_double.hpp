@@ -14,8 +14,15 @@
 //   a normal double); exponents two or more apart drop the smaller, whose ratio to the larger is then below
 //   2^-256, far beneath the binary64 rounding of the result.
 // Every operation is a fixed sequence of IEEE operations and exact scalings (the same bits on every CPU), and
-// the representation is unique (equal values compare equal by their fields).
+// the representation is unique (equal values compare equal by their fields). A value that is not finite (inf, or
+// NaN: also any value beyond the exponent's limit) stays not finite through every operation, as in IEEE
+// arithmetic: 0 / 0, 0 x inf and 0 x NaN are NaN, and a sum with a NaN is NaN whatever the other operand's
+// exponent, so ProgramMachine's `finite` sees it (its point at 0 under a zero order divides 0 by 0).
+// History: until 29 November 2026 a zero operand short-circuited a product or a quotient to 0, and a sum dropped
+// an operand two exponents below the other before looking at it, so NaN could vanish (code review of 22
+// November 2026, N1).
 #include "core/raii.hpp"
+#include "platform/ieee_arithmetic.hpp"
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -61,7 +68,9 @@ struct BlockDouble {
         if (e > limit || e < -limit)
             m = std::numeric_limits<double>::quiet_NaN();
         b.m = m;
-        b.e = e;
+        // A value that is not finite keeps the exponent 0, as the constructor gives it: its exponent means nothing,
+        // and products of such values would otherwise add exponents without bound.
+        b.e = std::isfinite(m) ? e : 0;
         return b;
     }
     explicit operator double() const {
@@ -89,19 +98,13 @@ struct BlockDouble {
             return normalized(a.m + b.m, a.e);
         if (gap == 1)
             return normalized(a.m + b.m * down, a.e);
-        return a; // b below 2^-256 of a
+        // b below 2^-256 of a, unless b is not finite (a NaN has the exponent 0): then the IEEE sum, inf or NaN.
+        return std::isfinite(b.m) ? a : normalized(a.m + b.m, 0);
     }
     friend BlockDouble operator-(BlockDouble a, BlockDouble b) { return a + (-b); }
-    friend BlockDouble operator*(BlockDouble a, BlockDouble b) {
-        if (a.m == 0 || b.m == 0)
-            return {};
-        return normalized(a.m * b.m, a.e + b.e);
-    }
-    friend BlockDouble operator/(BlockDouble a, BlockDouble b) {
-        if (a.m == 0)
-            return {};
-        return normalized(a.m / b.m, a.e - b.e);
-    }
+    // A zero significand gives the zero through normalized, so 0 x inf and 0 / 0 are NaN as in IEEE arithmetic.
+    friend BlockDouble operator*(BlockDouble a, BlockDouble b) { return normalized(a.m * b.m, a.e + b.e); }
+    friend BlockDouble operator/(BlockDouble a, BlockDouble b) { return normalized(a.m / b.m, a.e - b.e); }
     friend bool operator==(BlockDouble a, BlockDouble b) { return a.m == b.m && (a.m == 0 || a.e == b.e); }
     friend bool operator<(BlockDouble a, BlockDouble b) {
         // The windows of consecutive exponents do not overlap, so for values of one sign the exponent orders

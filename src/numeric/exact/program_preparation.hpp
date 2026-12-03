@@ -47,13 +47,15 @@ bool program_monomial(const Program &program, uint64_t degree, const GaussianRat
 // ball coefficients, at precisions doubling from 64 bits. A coefficient is decided zero when its ball lies within
 // 2^-D of zero, D an upper bound of the bits of a common denominator of the coefficients (a nonzero one is at least
 // 2^-D), and nonzero when its ball excludes zero. v is the first nonzero coefficient's index with every one below it
-// zero. Undecided coefficients at the precision ceiling, or an order past the width limit, give 0: no claim. A program
-// whose value at zero is clearly nonzero, the common case, costs one evaluation at 64 bits.
-uint64_t program_zero_order(const Program &program, uint64_t degree);
+// zero. Undecided coefficients at the precision ceiling, or an order past the width limit, give 0: no claim; so does a
+// cancellation (options.cancelled(), polled before every evaluation but the first). A program whose value at zero is
+// clearly nonzero, the common case, costs one evaluation at 64 bits.
+uint64_t program_zero_order(const Program &program, uint64_t degree, const cps_options &options);
 
 struct ProgramPreparation {
     // The refusals (section 4), and the resource rule of section 3.1 (the length against exact_operations, a
-    // constant against the exact storage limit).
+    // constant against the exact storage limit). A degree past 2^63 - 1 is refused as ConstantStorage, the refusal
+    // the top series' degree overflow takes (TopArithmetic::multiply): the solve reports both alike.
     enum class Refusal { None, NoOutput, Length, ConstantStorage, ZeroPolynomial, LeadingUndetermined };
     Refusal refusal = Refusal::None;
     std::string diagnostic; // the refusal's text; empty when the program is ready
@@ -73,8 +75,8 @@ struct ProgramPreparation {
 };
 // Validates and prepares a program: an output, a length within exact_operations, the proved degree and leading
 // coefficient (section 4; refusals: identically zero, the leading coefficient not determined, a constant over the
-// exact storage budget), and for degree 1 or more the modular verdict and the root bound. A program proved a
-// nonzero constant is ready with degree 0 (no roots), as a constant coefficient input is.
+// exact storage budget, a degree past 2^63 - 1), and for degree 1 or more the modular verdict and the root bound. A
+// program proved a nonzero constant is ready with degree 0 (no roots), as a constant coefficient input is.
 ProgramPreparation prepare_program(const Program &program, const cps_options &options);
 
 // The resident storage of a solve on the structured route, in bytes, for the rule of section 3.1 (temporary_bytes

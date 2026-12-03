@@ -9,6 +9,8 @@
 #include "input/coefficients/polynomial_input.hpp"
 #include "numeric/exact/prepared_structure.hpp"
 #include "core/query.hpp"
+#include "solve/certified_handoff.hpp"
+#include "numeric/exact/exact_preprocessing.hpp"
 #include <memory>
 #include <limits>
 #include <optional>
@@ -27,6 +29,13 @@ class SolveState {
   public:
     explicit SolveState(const DensePolynomial &, EnginePolicy = production_policy());
     explicit SolveState(DensePolynomial &&, EnginePolicy = production_policy());
+    // The ordinary cold numerical solve, with source-bound old proofs used
+    // only when publishing a stopped answer. No numerical import or warm-up.
+    explicit SolveState(CertifiedHandoff &&, EnginePolicy);
+    // The input with its exact preparation made before this state (PreparedInput): preprocessing takes the
+    // preparation's products in place of its own identical calls, and so prepares the same factors. The first
+    // advance must run under the exact allowances the preparation was made under.
+    explicit SolveState(PreparedInput &&, EnginePolicy);
     explicit SolveState(const cps_secular &, EnginePolicy = production_policy());
     // Program input (docs/slp-input-spec-20261015.md): the structured route on a ProgramSource, in Aberth mode
     // under the classical recipe's policy and in secular mode under the secular recipe's (session.cpp). The
@@ -34,6 +43,7 @@ class SolveState {
     explicit SolveState(const cps_program &, EnginePolicy);
     ~SolveState();
     cps_result advance(const cps_options *);
+    const CertificateHandoffStatistics &certificate_handoff_statistics() const;
 #ifdef CERTPOLYSOLVE_BUILD_RESEARCH
     struct ResearchCheckpoint {
         bool prepared = false, warm_eligible = false;

@@ -70,6 +70,7 @@ struct SplitPrime {
 };
 // Primes just above 2^61, in increasing order: each image carries 61 bits,
 // and nmod arithmetic keeps two spare bits in the word.
+static_assert(FLINT_BITS == 64, "the split primes are written for 64-bit words");
 constexpr ulong split_prime_floor = UINT64_C(1) << 61;
 SplitPrime next_split_prime(ulong after) {
     ulong p = after;
@@ -322,6 +323,10 @@ struct Arithmetic {
                 fmpz_CRT_ui(im.value(), im.value(), modulus.value(), imag, after, 0);
             }
             fmpz_mul_ui(modulus.value(), modulus.value(), after);
+            // The residues are integers below the modulus: together they are held to the same limit as the
+            // polynomials (storage), so a prime is the most a refusal comes late.
+            if (resources::multiply(residues.size(), fmpz_bits(modulus.value())) > options.exact_storage_limit())
+                throw BudgetExceeded{};
             const auto modulus_words = 1 + fmpz_bits(modulus.value()) / FLINT_BITS;
             charge(resources::multiply(2 * static_cast<uint64_t>(degree), modulus_words));
             // Rational reconstruction of every part; stop at the first miss.
@@ -449,7 +454,10 @@ ModularSquarefreeResult modular_squarefree(const GaussianPolynomial &p, const cp
 const uint64_t extension_proof_words = 3 * (sizeof(fq_nmod_struct) + 2 * sizeof(ulong)) / sizeof(ulong);
 
 GaussianDecomposition exact_complex_factors(std::span<const Coefficient> coefficients,
-                                            const cps_options &options, const EnginePolicy *trace) {
+                                            const cps_options &options, const EnginePolicy *trace,
+                                            std::optional<ModularSquarefreeResult> split_known) {
+    // A cancelled test is no verdict.
+    if (split_known == ModularSquarefreeResult::Cancelled) split_known.reset();
     GaussianDecomposition result;
     result.status = "Q(i) preprocessing not applicable";
     if (coefficients.size() < 2 || std::all_of(coefficients.begin(), coefficients.end(),
@@ -472,7 +480,7 @@ GaussianDecomposition exact_complex_factors(std::span<const Coefficient> coeffic
         // still runs: a pass keeps the square-free proof for the ball path, and anything else says nothing.
         result.status = "compact exponent expansion needs explicit allowance";
         if (modular_proof_admitted(coefficients.size(), split_proof_words, options)) {
-            const auto proof = squarefree_modular(coefficients, options);
+            const auto proof = split_known ? *split_known : squarefree_modular(coefficients, options);
             result.cancelled = proof == ModularSquarefreeResult::Cancelled;
             result.squarefree_proved = proof == ModularSquarefreeResult::Proved;
             if (result.squarefree_proved)
@@ -530,7 +538,10 @@ GaussianDecomposition exact_complex_factors(std::span<const Coefficient> coeffic
         auto split = ModularSquarefreeResult::Refused;
         if (modular_proof_admitted(size, split_proof_words, options)) {
             TraceScope phase(trace, "gaussian_split_modular_gcd", 30, size);
-            split = squarefree_modular(coefficients.first(size), options);
+            // The caller's verdict is for the coefficients it passed: it stands only where no zero root was set
+            // apart here and no trailing zero trimmed, so that this call would be the caller's.
+            split = split_known && zero_order == 0 && size == coefficients.size()
+                        ? *split_known : squarefree_modular(coefficients.first(size), options);
             if (split == ModularSquarefreeResult::Cancelled) throw Cancelled{};
         }
         arithmetic.checkpoint();

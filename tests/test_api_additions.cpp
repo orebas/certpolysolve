@@ -16,6 +16,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -487,6 +488,34 @@ void facts() {
     require(cps_result_squarefree(capped.r) == CPS_SQUAREFREE_PROVED, "the close pair is square-free");
     require(cps_result_termination(free.r) == CPS_SUCCESS && cps_result_sufficient_work_bits(free.r) == 0,
             "a solve that did not stop at its cap has a sufficient cap");
+    // The cap is Mahler's bound on the square-free part in x (the header's formula, written out here): degree n,
+    // coefficient height h bits, leading coefficient of l bits; separation bits ceil((n - 1)(h + log2(n + 1) / 2) +
+    // (n + 2) log2(n) / 2), size bits h + 2 - min(h + 1, l). The close pair: n = 2, h = 202, l = 201. The same pair
+    // in x^2 (a power composite, roots +-1 and +-(1 + 2^-200)^(1/2)) is of degree 4, and beside a root at zero of
+    // degree 3: their caps were once the reduced factor's, of degree 2 (code review of 22 November 2026, S6).
+    const auto mahler_cap = [](uint64_t n, uint64_t h, uint64_t l, uint64_t bits) {
+        const double log_norm = static_cast<double>(h) + 0.5 * std::log2(static_cast<double>(n + 1));
+        const auto separation = static_cast<uint64_t>(std::ceil(
+            static_cast<double>(n - 1) * log_norm + 0.5 * static_cast<double>(n + 2) * std::log2(static_cast<double>(n))));
+        return 2 * (separation + h + 2 - std::min(h + 1, l) + bits);
+    };
+    require(named == mahler_cap(2, 202, 201, CPS_DEFAULT_BITS), "the close pair's cap is not Mahler's bound on it");
+    const std::string c0 = "1606938044258990275541962092341162602522202993782792835301377",
+                      c1 = "-3213876088517980551083924184682325205044405987565585670602753";
+    Polynomial in_square({c0.c_str(), "0", c1.c_str(), "0", two200.c_str()}), with_zero({"0", c0.c_str(), c1.c_str(), two200.c_str()});
+    for (const auto &[p, n, name] : {std::tuple{in_square.p, uint64_t{4}, "the close pair in x^2"},
+                                     std::tuple{with_zero.p, uint64_t{3}, "the close pair and 0"}}) {
+        Result stop;
+        stop.r = solved(p, CPS_METHOD_AUTO, 64);
+        require(cps_result_termination(stop.r) == CPS_PRECISION_LIMIT && cps_result_stop_reason(stop.r) == CPS_STOP_PRECISION,
+                std::string(name) + " did not stop at the cap");
+        const auto cap = cps_result_sufficient_work_bits(stop.r);
+        require(cap == mahler_cap(n, 202, 201, CPS_DEFAULT_BITS) &&
+                    std::string(cps_result_diagnostics(stop.r)).find("so a cap of " + std::to_string(cap) + " bits") !=
+                        std::string::npos,
+                std::string(name) + ": the sufficient cap " + std::to_string(cap) + " is not Mahler's bound in x, " +
+                    std::to_string(mahler_cap(n, 202, 201, CPS_DEFAULT_BITS)) + ": " + cps_result_diagnostics(stop.r));
+    }
 
     // The hand-off: forced piecewise under a 64-bit cap on x^60 + 5x^30 - 3x + 1 reaches its precision budget.
     std::vector<const char *> sixty(61, "0");

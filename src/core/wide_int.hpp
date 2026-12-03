@@ -218,8 +218,8 @@ class UInt128 {
 };
 
 // A signed 128-bit integer in two's complement as __int128 behaves: the bits of a UInt128, read with bit 127 as
-// the sign; arithmetic modulo 2^128 (an overflow wraps, where the native type's is undefined), arithmetic right
-// shifts, signed comparisons.
+// the sign; arithmetic modulo 2^128 (an overflow wraps, where the native type's is undefined), division that
+// truncates toward zero with a remainder of the dividend's sign, arithmetic right shifts, signed comparisons.
 class Int128 {
     UInt128 bits_;
 
@@ -254,6 +254,13 @@ class Int128 {
     friend constexpr Int128 operator+(Int128 a, Int128 b) { return Int128(a.bits_ + b.bits_); }
     friend constexpr Int128 operator-(Int128 a, Int128 b) { return Int128(a.bits_ - b.bits_); }
     friend constexpr Int128 operator*(Int128 a, Int128 b) { return Int128(a.bits_ * b.bits_); }
+    // The quotient of the magnitudes, with the sign of the native type's: toward zero. A zero divisor, and the most
+    // negative value divided by -1, are undefined there (here the latter wraps). The remainder follows from it.
+    friend constexpr Int128 operator/(Int128 a, Int128 b) {
+        const UInt128 quotient = (a.negative() ? -a.bits_ : a.bits_) / (b.negative() ? -b.bits_ : b.bits_);
+        return a.negative() != b.negative() ? Int128(-quotient) : Int128(quotient);
+    }
+    friend constexpr Int128 operator%(Int128 a, Int128 b) { return a - a / b * b; }
     friend constexpr Int128 operator&(Int128 a, Int128 b) { return Int128(a.bits_ & b.bits_); }
     friend constexpr Int128 operator|(Int128 a, Int128 b) { return Int128(a.bits_ | b.bits_); }
     friend constexpr Int128 operator^(Int128 a, Int128 b) { return Int128(a.bits_ ^ b.bits_); }
@@ -270,6 +277,8 @@ class Int128 {
     constexpr Int128 &operator+=(Int128 b) { return *this = *this + b; }
     constexpr Int128 &operator-=(Int128 b) { return *this = *this - b; }
     constexpr Int128 &operator*=(Int128 b) { return *this = *this * b; }
+    constexpr Int128 &operator/=(Int128 b) { return *this = *this / b; }
+    constexpr Int128 &operator%=(Int128 b) { return *this = *this % b; }
     constexpr Int128 &operator&=(Int128 b) { return *this = *this & b; }
     constexpr Int128 &operator|=(Int128 b) { return *this = *this | b; }
     constexpr Int128 &operator^=(Int128 b) { return *this = *this ^ b; }

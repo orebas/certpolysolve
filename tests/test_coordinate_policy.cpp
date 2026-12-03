@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <stdexcept>
 
@@ -461,6 +463,154 @@ static void scale_invariant_centering() {
             "the plain rule did not refuse the small translation before building it");
 }
 
+// A part of the centre at the size of an input's noise is zero (1 December 2026). The Gaussian polynomial
+// 2^n (z - 1/2)^n + 1 + i 2^(n + 6 - noise) z^(n - 1) has its mean root at 1/2 - i 2^-noise, n = 64: each part of
+// the centre is rounded to its own 8 bits, so before the rule the centre was 1/2 - i 2^-noise and the exact translate
+// about n x noise bits a coefficient; the imaginary part is far too small to gain, and the centre is now 1/2.
+static void noise_part_centering() {
+    const slong n=64, noise=700;
+    d::DensePolynomial input;
+    input.coefficients.resize(static_cast<size_t>(n+1));
+    d::IntegerPolynomial power;
+    fmpz_poly_set_coeff_si(power.value(),0,-1);
+    fmpz_poly_set_coeff_si(power.value(),1,2);
+    fmpz_poly_pow(power.value(),power.value(),static_cast<ulong>(n));   // (2z - 1)^n = 2^n (z - 1/2)^n
+    fmpz_poly_set_coeff_si(power.value(),0,fmpz_get_si(power.value()->coeffs)+1);
+    for (slong k=0;k<=n;++k)
+        fmpq_set_fmpz(input.coefficients[static_cast<size_t>(k)].real.significand.value(),power.value()->coeffs+k);
+    fmpq_one(input.coefficients[static_cast<size_t>(n-1)].imag.significand.value());
+    fmpq_div_2exp(input.coefficients[static_cast<size_t>(n-1)].imag.significand.value(),
+                  input.coefficients[static_cast<size_t>(n-1)].imag.significand.value(),
+                  static_cast<ulong>(noise-n-6));
+    auto policy=d::maintained_method_policy(CPS_METHOD_SECULAR);
+    require(policy.complex_centering,"maintained secular omitted complex centering");
+    struct Seen { std::string reason; bool accepted; uint64_t output_bits; };
+    std::vector<Seen> seen;
+    policy.trace_data=&seen;
+    policy.trace=[](void *data,const d::TraceEvent &e) {
+        if (std::string_view(e.stage)=="exact-centering")
+            static_cast<std::vector<Seen> *>(data)->push_back({e.reason,e.preparation_accepted,e.exact_output_bits});
+    };
+    d::SolveState state(std::move(input),policy);
+    cps_options options;
+    options.method=CPS_METHOD_SECULAR;options.goal=CPS_ROOT_APPROXIMATION;
+    options.bits=53;options.max_work_bits=4096;options.work_units=1000;
+    const cps_result result=state.advance(&options);
+    require(result.goal_met && d::disjoint(result.roots),"the noise-centre fixture failed to finish");
+    uint64_t total=0;
+    for (const auto &r:result.roots) total+=r.count;
+    require(total==static_cast<uint64_t>(n),"the noise-centre fixture lost roots");
+    bool accepted=false;
+    for (const auto &e:seen) {
+        require(e.output_bits<64*n*8,"a translate carried the noise-size part of its centre");
+        accepted=accepted||e.accepted;
+    }
+    require(accepted,"the centring at 1/2 was not made");
+}
+
+// A secular equation reaches the first centre's noise rule (1 December 2026) through the native route's fallback: at
+// its precision cap the native iteration hands the equation over as its expanded numerator, an exact factor, which the
+// secular recipe centres like a coefficient list's (2 December 2026). The fixture: sum_k (1/80)/(x - b_k) - 1 with
+// poles 1 + 2^-700 i (a noise-size imaginary part), 2, 2 + 2^-200 and 3, ..., 79, by the secular method asked for 200
+// bits under a cap of 128, so that the native iteration stops at the cap and hands the numerator on. Its mean root has an
+// imaginary part of about 2^-706: before the rule the centre kept it, and the translate grew each coefficient by about
+// 700 bits.
+static void secular_input_noise_centering() {
+    constexpr slong n = 80;
+    std::vector<std::string> poles{"1", "2"}, imag(static_cast<size_t>(n), "0");
+    // 2 + 2^-200 and 2^-700 as exact fractions.
+    std::string two_plus, noise;
+    {
+        fmpz_t big;
+        fmpz_init(big);
+        fmpz_one(big);
+        fmpz_mul_2exp(big, big, 200);
+        char *den = fmpz_get_str(nullptr, 10, big);
+        fmpz_mul_ui(big, big, 2);
+        fmpz_add_ui(big, big, 1);
+        char *num = fmpz_get_str(nullptr, 10, big);
+        two_plus = std::string(num) + "/" + den;
+        flint_free(num);
+        flint_free(den);
+        fmpz_one(big);
+        fmpz_mul_2exp(big, big, 700);
+        char *noise_den = fmpz_get_str(nullptr, 10, big);
+        noise = std::string("1/") + noise_den;
+        flint_free(noise_den);
+        fmpz_clear(big);
+    }
+    poles.push_back(two_plus);
+    for (slong k = 3; k < n; ++k) poles.push_back(std::to_string(k));
+    imag[0] = noise;
+    std::vector<cps_secular_term_view> terms(static_cast<size_t>(n));
+    for (size_t k = 0; k < terms.size(); ++k) terms[k] = {"1/80", "0", poles[k].c_str(), imag[k].c_str()};
+    cps_secular *secular = nullptr;
+    require(cps_secular_create(terms.data(), terms.size(), nullptr, &secular) == CPS_OK, "the secular fixture was refused");
+    auto policy = d::maintained_method_policy(CPS_METHOD_SECULAR);
+    struct Seen { std::string reason; bool accepted; uint64_t input_bits, output_bits; };
+    std::vector<Seen> seen;
+    policy.trace_data = &seen;
+    policy.trace = [](void *data, const d::TraceEvent &e) {
+        if (std::string_view(e.stage) == "exact-centering")
+            static_cast<std::vector<Seen> *>(data)->push_back(
+                {e.reason, e.preparation_accepted, e.exact_input_bits, e.exact_output_bits});
+    };
+    d::SolveState state(*secular, policy);
+    cps_options options;
+    options.method = CPS_METHOD_SECULAR; options.goal = CPS_ROOT_APPROXIMATION;
+    options.bits = 200; options.max_work_bits = 128; options.work_units = 1000;
+    const cps_result result = state.advance(&options);
+    cps_secular_destroy(secular);
+    require(result.diagnostics.find("exact secular numerator") != std::string::npos,
+            "the secular fixture did not leave the native route: it tests nothing");
+    require(!seen.empty(), "the expanded numerator was not centred: it tests nothing");
+    // The exact translate grows the polynomial by about n^2 / 2 times the centre's bits: here from 71,427 bits to 132,883
+    // with the rule (the real part's few bits), and to 9,171,629 without it (the noise part's 700 more). The bound,
+    // 64 n^2 bits of growth, lies between the two by a factor of 6.7 above and 22 below.
+    bool translated = false;
+    for (const auto &e : seen) {
+        if (!e.output_bits) continue;
+        translated = true;
+        require(e.output_bits < e.input_bits + static_cast<uint64_t>(64 * n * n),
+                "a translate carried the noise-size part of its centre");
+    }
+    require(translated, "the expanded numerator was not translated: it tests nothing");
+    require(!result.goal_met || d::disjoint(result.roots), "the secular fixture's answer is not disjoint");
+}
+
+// The classical recipe's later centre is kept to an absolute grid of 2^-margin of the unresolved group's spread
+// (round_center_to_spread, 2 December 2026): its parts land on the grid within half a step of where they were, keep
+// at least 2 bits, and a spread that is not finite leaves the centre as it is.
+static void spread_rounding() {
+    d::ComplexBall c, before;
+    arb_set_d(acb_realref(c.value()), 0.123456789012345678);
+    arb_set_d(acb_imagref(c.value()), -3.25e-7);
+    arb_set_round(acb_realref(c.value()), acb_realref(c.value()), 1024);
+    acb_set(before.value(), c.value());
+    d::round_center_to_spread(c.value(), -30.5, 8);          // grid 2^(-31 - 8) = 2^-39
+    for (int part = 0; part < 2; ++part) {
+        const arb_srcptr was = part ? acb_imagref(before.value()) : acb_realref(before.value());
+        const arb_srcptr now = part ? acb_imagref(c.value()) : acb_realref(c.value());
+        d::Float scaled, diff;
+        arf_mul_2exp_si(scaled.value(), arb_midref(now), 39);
+        require(arf_is_int(scaled.value()), "a part of the centre is not on the spread's grid");
+        arf_sub(diff.value(), arb_midref(now), arb_midref(was), ARF_PREC_EXACT, ARF_RND_NEAR);
+        arf_mul_2exp_si(diff.value(), diff.value(), 40);
+        require(arf_cmpabs_ui(diff.value(), 1) <= 0, "a part of the centre moved more than half a grid step");
+    }
+    require(arf_bits(arb_midref(acb_realref(c.value()))) <= 40, "the real part keeps more bits than the grid allows");
+    d::ComplexBall tiny;
+    arb_set_d(acb_realref(tiny.value()), 1e-30);
+    d::round_center_to_spread(tiny.value(), -10, 8);          // grid 2^-18: a part far below it keeps 2 bits
+    require(!arf_is_zero(arb_midref(acb_realref(tiny.value()))) && arf_bits(arb_midref(acb_realref(tiny.value()))) <= 2,
+            "a part below the grid did not keep its two bits");
+    d::ComplexBall same;
+    arb_set_d(acb_realref(same.value()), 0.123456789012345678);
+    acb_set(before.value(), same.value());
+    d::round_center_to_spread(same.value(), -std::numeric_limits<double>::infinity(), 8);
+    require(acb_equal(same.value(), before.value()), "a spread that is not finite changed the centre");
+}
+
 // The centroid of a polynomial with one distant root lies far from every root. The translate there
 // has enormous coefficients and no rule can accept it; it must be refused before it is built (found
 // on a monic polynomial of degree 512 with 65,536-bit coefficients, 12 October 2026). The bound that
@@ -499,6 +649,155 @@ static void distant_root_centering() {
         require(height(shifted.value())>=*bound,"the predicted height exceeds the built translate's");
     }
     require(bounded>=200,"too few translates were bounded to test the prediction");
+    flint_rand_clear(state);
+}
+
+// A translate that the height rules must refuse is predicted from the coefficients where the polynomial is largest,
+// and not built (translate_lower_bounds; 1 December 2026: at degree 16,384 a centre of 2^-11 cost 5 GB and half of
+// the solve for a translate that was thrown away). The fixture: x^96 + x^95, +-2^20 from x^94 down to x, and 1. Its
+// mean root is -1/96. The translate's constant term is about 2^20 / 96, which leaves the rules their 7 bits, so the
+// constant term's bound decides nothing; the coefficient of x keeps its 2^20, so neither rule can gain 7 bits. The
+// bounds must never exceed what the built translate shows, for integer and for Gaussian polynomials.
+static void translate_bound_centering() {
+    const slong degree=96;
+    d::IntegerPolynomial p;
+    for (slong k=0;k<=degree;++k) {
+        slong value=1;
+        if (k>=1 && k<=degree-2) value=(std::popcount(static_cast<ulong>(k)&(static_cast<ulong>(k)>>1))%2 ? -1 : 1)*(WORD(1)<<20);
+        fmpz_poly_set_coeff_si(p.value(),k,value);
+    }
+    {
+        d::Rational center;
+        fmpq_set_si(center.value(),-171,16384); // -1/96 to 8 bits
+        const auto floor_height=d::translated_height_lower_bound(p.value(),center.value());
+        require(floor_height && 20-*floor_height>=7,"the fixture's constant term decides: it tests nothing");
+    }
+    for (const bool scale_invariant : {false,true}) {
+        const auto seen=secular_centering(p.value(),scale_invariant);
+        require(reason_seen(seen,"centering-translate-bound",false),"a translate that keeps its largest coefficient was not refused by it");
+        require(!reason_seen(seen,"centering-no-height-improvement",false),"a translate that keeps its largest coefficient was built");
+        require(!reason_seen(seen,"centering-selected",true),"a translate that keeps its largest coefficient was taken");
+    }
+    // The same polynomial times 3 + 4i takes the Gaussian rules.
+    {
+        certpolysolve::detail::DensePolynomial complex_input;
+        complex_input.coefficients.resize(static_cast<size_t>(degree+1));
+        d::Integer part;
+        for (slong k=0;k<=degree;++k) {
+            fmpz_mul_ui(part.value(),p.value()->coeffs+k,3);
+            fmpq_set_fmpz(complex_input.coefficients[static_cast<size_t>(k)].real.significand.value(),part.value());
+            fmpz_mul_ui(part.value(),p.value()->coeffs+k,4);
+            fmpq_set_fmpz(complex_input.coefficients[static_cast<size_t>(k)].imag.significand.value(),part.value());
+        }
+        const auto seen=centering_events(std::move(complex_input));
+        const auto has=[&](std::string_view reason) {
+            return std::any_of(seen.begin(),seen.end(),[&](const CenteringEvent &e) {return e.reason==reason;});
+        };
+        require(has("centering-translate-bound"),"a Gaussian translate that keeps its largest coefficient was not refused by it");
+        require(!has("centering-no-height-improvement") && !has("centering-selected"),
+                "a Gaussian translate that keeps its largest coefficient was built");
+    }
+    // The classical recipe's first centring takes the same prediction (solver.cpp).
+    {
+        certpolysolve::detail::DensePolynomial dense;
+        dense.coefficients.resize(static_cast<size_t>(degree+1));
+        for (slong k=0;k<=degree;++k)
+            fmpq_set_fmpz(dense.coefficients[static_cast<size_t>(k)].real.significand.value(),p.value()->coeffs+k);
+        auto policy=d::maintained_method_policy(CPS_METHOD_CLASSICAL);
+        std::vector<std::pair<std::string,bool>> seen;
+        policy.trace_data=&seen;
+        policy.trace=[](void *data,const d::TraceEvent &e) {
+            if (std::string_view(e.stage)=="exact-centering")
+                static_cast<std::vector<std::pair<std::string,bool>> *>(data)->emplace_back(e.reason,e.preparation_accepted);
+        };
+        d::SolveState state(std::move(dense),policy);
+        cps_options options;
+        options.method=CPS_METHOD_CLASSICAL;options.goal=CPS_ROOT_APPROXIMATION;
+        options.bits=53;options.max_work_bits=4096;options.work_units=1000;
+        cps_result result=state.advance(&options);
+        require(result.goal_met && d::disjoint(result.roots),"the classical centering fixture failed to finish");
+        require(reason_seen(seen,"centering-translate-bound",false),
+                "the classical recipe did not refuse a translate that keeps its largest coefficient");
+        require(!reason_seen(seen,"centering-no-height-improvement",false) && !reason_seen(seen,"centering-selected",true),
+                "the classical recipe built a translate that keeps its largest coefficient");
+    }
+    const auto all=[](slong n) {
+        std::vector<slong> which(static_cast<size_t>(n+1));
+        for (slong k=0;k<=n;++k) which[static_cast<size_t>(k)]=k;
+        return which;
+    };
+    const double scales[]={-3,-0.5,0,0.7,4};
+    flint_rand_t state;
+    flint_rand_init(state);
+    d::IntegerPolynomial q,shifted;
+    d::Rational center;
+    slong bounded=0;
+    for (int trial=0;trial<400;++trial) {
+        fmpz_poly_randtest_not_zero(q.value(),state,2+static_cast<slong>(n_randint(state,40)),
+                                    1+static_cast<flint_bitcnt_t>(n_randint(state,300)));
+        const slong n=fmpz_poly_degree(q.value());
+        if (n<1) continue;
+        fmpq_randtest(center.value(),state,1+static_cast<flint_bitcnt_t>(n_randint(state,80)));
+        const auto bounds=d::translate_lower_bounds(q.value(),center.value(),all(n),d::heuristics::centering_preview_bits);
+        if (!bounds || !d::center_integer(shifted.value(),q.value(),center.value(),UINT64_MAX,nullptr)) continue;
+        require(fmpz_poly_degree(shifted.value())==n,"the built translate lost its degree");
+        const slong lead=static_cast<slong>(fmpz_bits(fmpz_poly_lead(shifted.value())));
+        for (slong k=0;k<=n;++k) {
+            const slong bound=bounds->relative(static_cast<size_t>(k));
+            if (bound==d::TranslateLowerBounds::none) continue;
+            ++bounded;
+            require(!fmpz_is_zero(shifted.value()->coeffs+k),"a zero coefficient of the translate was bounded away from zero");
+            require(static_cast<slong>(fmpz_bits(shifted.value()->coeffs+k))-lead>=bound,
+                    "a coefficient's predicted size exceeds the built translate's");
+        }
+        if (bounds->height_floor()!=d::TranslateLowerBounds::none) {
+            require(FLINT_ABS(fmpz_poly_max_bits(shifted.value()))-lead>=bounds->height_floor(),
+                    "the predicted height exceeds the built translate's");
+            const auto profile=d::height_profile(shifted.value());
+            for (const double t:scales)
+                require(d::height_at(profile,t)+1e-6>=bounds->height_floor_at(t),
+                        "the predicted height at a scale exceeds the built translate's");
+        }
+    }
+    require(bounded>=2000,"too few integer coefficients were bounded to test the prediction");
+    // Gaussian polynomials with rational parts, and Gaussian rational centres.
+    slong gaussian_bounded=0,refused=0;
+    d::Rational zero;
+    for (int trial=0;trial<300;++trial) {
+        const size_t length=2+static_cast<size_t>(n_randint(state,24));
+        d::GaussianPolynomial g(length),translated;
+        for (auto &c:g) {
+            fmpq_randtest(c.real.value(),state,1+static_cast<flint_bitcnt_t>(n_randint(state,120)));
+            fmpq_randtest(c.imag.value(),state,1+static_cast<flint_bitcnt_t>(n_randint(state,120)));
+        }
+        if (g.back().zero()) continue;
+        d::GaussianRational point;
+        fmpq_randtest(point.real.value(),state,1+static_cast<flint_bitcnt_t>(n_randint(state,40)));
+        fmpq_randtest(point.imag.value(),state,1+static_cast<flint_bitcnt_t>(n_randint(state,40)));
+        const slong n=static_cast<slong>(length)-1;
+        const auto bounds=d::translate_lower_bounds(g,point,all(n),d::heuristics::centering_preview_bits);
+        if (!bounds || !d::center_gaussian(translated,g,point,UINT64_MAX,nullptr)) continue;
+        const auto profile=d::height_profile(translated);
+        require(profile.present.back(),"the built Gaussian translate lost its degree");
+        for (slong k=0;k<=n;++k) {
+            const slong bound=bounds->relative(static_cast<size_t>(k));
+            if (bound==d::TranslateLowerBounds::none) continue;
+            ++gaussian_bounded;
+            require(profile.present[static_cast<size_t>(k)],"a zero Gaussian coefficient of the translate was bounded away from zero");
+            require(profile.bits[static_cast<size_t>(k)]-profile.bits.back()>=bound,
+                    "a Gaussian coefficient's predicted size exceeds the built translate's");
+        }
+        if (bounds->height_floor()!=d::TranslateLowerBounds::none)
+            for (const double t:scales)
+                require(d::height_at(profile,t)+1e-6>=bounds->height_floor_at(t),
+                        "the predicted Gaussian height at a scale exceeds the built translate's");
+        if (d::gaussian_translate_cannot_improve_height(*bounds)) {
+            ++refused;
+            require(!d::gaussian_center_improves_height(g,translated),
+                    "a Gaussian translate predicted to gain no height gains it");
+        }
+    }
+    require(gaussian_bounded>=1500 && refused>=50,"too few Gaussian translates were bounded to test the prediction");
     flint_rand_clear(state);
 }
 
@@ -697,10 +996,11 @@ int main() {
         translated_roots(CPS_METHOD_SECULAR);
         scale_invariant_centering();
         distant_root_centering();
+        translate_bound_centering();
         origin_scales_centering();
         origin_basis();
         origin_rule_at_a_high_goal();
-        center_rounding();complex_multiple_centering();
+        center_rounding();complex_multiple_centering();noise_part_centering();secular_input_noise_centering();spread_rounding();
         std::cout<<"coordinate policy analytic/count/resource checks passed\n";
     } catch (const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}
 }

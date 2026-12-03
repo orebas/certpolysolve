@@ -299,7 +299,9 @@ class RealRegionFilter {
         // number of the input's and e's own sizes, so the search ends far sooner.)
         const slong finest = static_cast<slong>(resources::precision_max / 2);
         for (slong below = 0;; below = resources::precision_sum(resources::precision_product(below, 2), 1)) {
-            if (static_cast<uint64_t>(below) > reach || below >= finest - std::abs(k0) || o.cancelled()) return false;
+            // The grid's bits are k0 + below, or below where the grid starts coarser than 1 (k0 < 0).
+            if (resources::add(static_cast<uint64_t>(below), static_cast<uint64_t>(std::max<slong>(k0, 0))) > reach ||
+                below >= finest - std::abs(k0) || o.cancelled()) return false;
             const slong k = k0 + below;
             // c = e rounded toward the root (up for a lower end, down for an upper one) to a multiple of 2^-k
             if (k >= 0) fmpq_mul_2exp(scaled.value(), e.value(), static_cast<ulong>(k));

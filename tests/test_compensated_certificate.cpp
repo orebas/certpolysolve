@@ -153,7 +153,7 @@ uint64_t check_planted(const Planted &input, double perturbation, uint64_t bits,
 // others held. Every moving point must then be proved, its rectangle holding exactly one planted root, no two the
 // same; the held points must not move. Returns the points proved before the repair (the starts' own proofs).
 uint64_t check_refine(const Planted &input, const std::vector<std::pair<double, double>> &starts,
-                      const std::vector<int64_t> &moving, const std::string &name) {
+                      const std::vector<slong> &moving, const std::string &name) {
     const d::CompensatedCertificate tier(input.polynomial.value());
     require(tier.available(), name + ": the tier is unavailable");
     const auto o = goal(53);
@@ -276,6 +276,93 @@ int main() {
                     proved += check_planted(input, perturbation, bits, "planted degree " + std::to_string(n), false);
         }
         require(proved > 0, "the tier proved nothing");
+        // 2a. A function left out (the constructor's `omitted`). f has planted roots; g = f - delta differs from it by
+        //     the constant function E = delta, and the tier is built on g with the bound |delta|. Its statements are
+        //     then about f = g + E: every rectangle it proves must hold exactly one planted root of f, although the
+        //     tier never saw f. With delta 2^-100 of the smallest |f'(root)| |root| the bound costs nothing (as many
+        //     proofs as on f itself). With delta 2^-45 of it, the root of g nearest the root where that minimum is
+        //     taken lies about 2^-45 of its modulus away, 8,000 goal half-widths: with the bound the tier must decline
+        //     there (the bound alone exceeds what the test's circle allows), and without the bound it proves a
+        //     rectangle about g's root that misses f's, which is what the bound is for.
+        uint64_t left_out = 0;
+        for (const int n : {4, 8, 16}) {
+            std::uniform_int_distribution<int64_t> mantissa(-(int64_t(1) << 30), int64_t(1) << 30);
+            std::vector<std::pair<int64_t, int64_t>> roots;
+            for (int j = 0; j < n; ++j) roots.emplace_back(mantissa(rng), mantissa(rng));
+            const auto f = planted(roots, 30);
+            const std::string name = "a function left out at degree " + std::to_string(n);
+            // The smallest |f'(root)| |root|, from below, and the root where it is taken.
+            d::RealBall least;
+            size_t worst = 0;
+            for (size_t j = 0; j < f.roots.size(); ++j) {
+                d::ComplexBall value, slope;
+                acb_poly_evaluate2(value.value(), slope.value(), f.polynomial.value(), f.roots[j].value(), reference_bits);
+                acb_mul(slope.value(), slope.value(), f.roots[j].value(), reference_bits);
+                d::RealBall size;
+                acb_abs(size.value(), slope.value(), reference_bits);
+                if (j == 0 || arb_lt(size.value(), least.value())) {
+                    arb_set(least.value(), size.value());
+                    worst = j;
+                }
+            }
+            const auto point_of = [](const d::ComplexBall &root) {
+                d::ComplexBall point;
+                acb_set_d_d(point.value(), arf_get_d(arb_midref(acb_realref(root.value())), ARF_RND_NEAR),
+                            arf_get_d(arb_midref(acb_imagref(root.value())), ARF_RND_NEAR));
+                return point;
+            };
+            const auto holds_one = [&](const d::Root &out) {
+                int held = 0;
+                for (const auto &other : f.roots) held += acb_contains(out.box.value(), other.value());
+                return held == 1;
+            };
+            const uint64_t on_f = check_planted(f, 0.0, 53, name, false);
+            for (const slong shift : {slong(-100), slong(-45)}) {
+                d::RealBall delta;
+                arb_mul_2exp_si(delta.value(), least.value(), shift);
+                arb_get_mid_arb(delta.value(), delta.value());
+                d::ComplexPolynomial g;
+                acb_poly_set(g.value(), f.polynomial.value());
+                d::ComplexBall constant;
+                acb_poly_get_coeff_acb(constant.value(), g.value(), 0);
+                acb_sub_arb(constant.value(), constant.value(), delta.value(), reference_bits);
+                acb_poly_set_coeff_acb(g.value(), 0, constant.value());
+                d::Magnitude bound;
+                arb_get_mag(bound.value(), delta.value());
+                const d::CompensatedCertificate with(g.value(), bound.value()), without(g.value());
+                require(with.available() && without.available() && with.carries_errors(), name + ": the tier is unavailable");
+                uint64_t proved_here = 0;
+                for (size_t j = 0; j < f.roots.size(); ++j) {
+                    const auto point = point_of(f.roots[j]);
+                    d::Root out;
+                    if (!with.certify(out, point.value(), goal(53), 85)) continue;
+                    ++proved_here;
+                    require(holds_one(out) && acb_contains(out.box.value(), f.roots[j].value()),
+                            name + ": a rectangle proved with a function left out does not hold its root of f");
+                }
+                if (shift == -100) {
+                    require(proved_here == on_f, name + ": a bound of 2^-100 cost a proof");
+                    left_out += proved_here;
+                } else {
+                    const auto point = point_of(f.roots[worst]);
+                    d::Root out;
+                    require(!with.certify(out, point.value(), goal(53), 85),
+                            name + ": a rectangle was proved where the bound alone exceeds the test's allowance");
+                    require(without.certify(out, point.value(), goal(53), 85) &&
+                                !acb_contains(out.box.value(), f.roots[worst].value()),
+                            name + ": without the bound, the polynomial's own root was not proved apart from f's");
+                }
+            }
+        }
+        require(left_out > 0, "no rectangle was proved with a function left out");
+        // An infinite bound leaves nothing to prove with.
+        {
+            const auto f = planted({{int64_t(1) << 30, 0}, {-(int64_t(3) << 30), int64_t(1) << 29}}, 30);
+            d::Magnitude infinite;
+            mag_inf(infinite.value());
+            require(!d::CompensatedCertificate(f.polynomial.value(), infinite.value()).available(),
+                    "the tier is available with an infinite bound on what was left out");
+        }
         // 2b. The Newton retry (heuristics::compensated_newton_retries): from points too far for the first proof (its
         //     Taylor remainder over the step) but in Newton's quadratic range, certify proves at the point nearest the
         //     step's end. Each such rectangle holds exactly one planted root (check_planted), and some point that
@@ -464,7 +551,8 @@ int main() {
             require(pair_before == 0, "the pair's conjugate starts were proved without the repair");
         }
         std::cout << "compensated certificate: " << points << " evaluations bounded, " << proved
-                  << " planted roots proved, each rectangle with exactly one root; " << retried
+                  << " planted roots proved, each rectangle with exactly one root; " << left_out
+                  << " proved with a function left out, each holding its root of the whole; " << retried
                   << " points proved by the Newton retry alone; declines held; may_certify refused "
                   << refused << " points of the 2^1100-wide sum and kept all " << kept << " points prove proves; " << checked
                   << " public boxes checked against 400-bit roots, " << tier_boxes << " of them the tier's\n";

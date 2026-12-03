@@ -42,15 +42,15 @@ struct RecordAllocations {
 
 static void region_compact_exponents() {
     RecordAllocations recording;
+    certpolysolve::Options options;
+    options.max_bits = 256;
+    options.resources.emplace();
+    options.resources->exact_materialization_bits = 4096;
     for (const long exponent : {8000000, -8000000}) {
         for (const int sign : {-1, 1}) {
             certpolysolve::Polynomial p;
             p.set(0, (sign > 0 ? "-1@" : "1@") + std::to_string(exponent)).set(1, 1);
             const certpolysolve::Dyadic known(std::to_string(sign), std::to_string(exponent));
-            certpolysolve::Options options;
-            options.max_bits = 256;
-            options.resources.emplace();
-            options.resources->exact_materialization_bits = 4096;
             for (int region = 0; region < 3; ++region) {
                 const auto answer = certpolysolve::real_roots(p, region == 0 ? certpolysolve::at_least(0)
                                                           : region == 1 ? certpolysolve::at_most(0)
@@ -67,6 +67,18 @@ static void region_compact_exponents() {
             }
         }
     }
+    // Validation must order these ends by their enclosures before the
+    // real-region filter asks for exact rationals that exceed the budget.
+    const certpolysolve::Polynomial linear{-1, 1};
+    const auto ordered = certpolysolve::real_roots(linear, certpolysolve::between("1@8000000", "1@8000001"), options);
+    require(ordered.stop() == certpolysolve::Stop::error &&
+                ordered.message().find("exact storage policy") != std::string::npos,
+            "ordered compact bounds did not reach the exact storage check: " + ordered.message());
+    const auto reversed = certpolysolve::real_roots(linear, certpolysolve::between("1@8000001", "1@8000000"), options);
+    require(reversed.stop() == certpolysolve::Stop::error &&
+                reversed.message().find("a region's lower end exceeds its upper end") != std::string::npos,
+            "reversed compact bounds did not fail the order check: " + reversed.message());
+
     // A valid coarse enclosure of the one root 1/3 of 3x - 1. Crossing the region end requires placement;
     // a wholly contained interval needs no such test, even when its other endpoint is enormous.
     namespace d = certpolysolve::detail;
@@ -96,6 +108,43 @@ static void region_compact_exponents() {
     }
     // Generous headroom for backend bookkeeping, far below the million-byte request made by expanding 2^8000000.
     require(largest_gmp_request < 64 * 1024, "region filtering expanded a compact endpoint into a large rational");
+}
+
+// A root 2^-1587 above the region's lower end 1/3 is placed by signs at points ever nearer the end. The cut point's
+// grid is 2^-(k0 + below): k0 starts the search and below is the bits it added. Both count against the caller's exact
+// storage limit. x^1000 - 6x + 2 has small coefficients, so nothing else the placing reads is near the limit: one root
+// at 1/3 + 3^-1000/6 or so in [0, hi], hi being 1/3 rounded up to a multiple of 2^-580. Exactly, k0 = 582, and the
+// first point between 1/3 and the root is at below = 1023 (0, 1, 3, ..., 511 pass it): 1605 bits.
+static void region_cut_counts_its_grid() {
+    namespace d = certpolysolve::detail;
+    for (const uint64_t limit : {UINT64_C(1605), UINT64_C(1604)}) {
+        d::Float lo, hi;
+        d::Integer numerator;
+        fmpz_one(numerator.value());
+        fmpz_mul_2exp(numerator.value(), numerator.value(), 580);
+        fmpz_cdiv_q_ui(numerator.value(), numerator.value(), 3);
+        arf_set_fmpz(hi.value(), numerator.value());
+        arf_mul_2exp_si(hi.value(), hi.value(), -580);
+        arf_zero(lo.value());
+        d::Root root;
+        root.endpoints = {d::Endpoint(lo.value()), d::Endpoint(hi.value()), d::Endpoint{}, d::Endpoint{}};
+        arb_set_interval_arf(acb_realref(root.box.value()), lo.value(), hi.value(), 1024);
+        root.count = root.multiplicity = 1;
+        root.realness = CPS_REAL;
+        std::vector<d::Root> roots;
+        roots.push_back(std::move(root));
+        cps_options options;
+        options.exact_budget = limit;
+        options.max_work_bits = 8192;
+        options.region.real_lower = d::Number("1/3");
+        d::RealRegionFilter filter(options, {{0, d::Number("2")}, {1, d::Number("-6")}, {1000, d::Number("1")}});
+        require(!filter.refusal(), "the region's end was refused");
+        const auto outcome = filter.keep(roots, options, 128);
+        const std::string at = " at a limit of " + std::to_string(limit) + " bits";
+        require(roots.size() == 1 && !outcome.refusal, "the root was dropped, or an exact test refused" + at);
+        require(outcome.undecided == size_t(limit < 1605),
+                (limit < 1605 ? "a cut point beyond the limit was used" : "a cut point of the limit's bits was refused") + at);
+    }
 }
 
 static bool dyadic_end(const Rational &x) {
@@ -633,6 +682,7 @@ int main() {
     };
     try {
         timed("region_compact_exponents", region_compact_exponents);
+        timed("region_cut_counts_its_grid", region_cut_counts_its_grid);
         timed("isolation_unsupported", isolation_unsupported);
         timed("isolation_dense", isolation_dense);
         timed("isolation_sparse", isolation_sparse);

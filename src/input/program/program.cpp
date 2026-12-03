@@ -158,7 +158,8 @@ Program parse_program(std::string_view text) {
                 program.output = output;
             } else
                 throw std::invalid_argument("unknown operation '" + std::string(f[0]) + "'");
-        } catch (const std::exception &error) {
+        } catch (const std::invalid_argument &error) {
+            // A parse error names its line; any other failure, std::bad_alloc above all, passes unchanged.
             throw std::invalid_argument("program line " + std::to_string(number) + ": " + error.what());
         }
     }

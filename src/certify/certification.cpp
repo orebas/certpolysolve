@@ -321,14 +321,31 @@ void prove_real_by_reflection(std::vector<Root> &cover, slong precision, bool ke
 }
 
 bool merge_overlapping(std::vector<Root> &cover, slong precision) {
-    // The usual cover has no overlap, and then the pairwise loop below changes
+    // The usual cover has no overlap, and then the loop below changes
     // nothing: the sweep finds that out without comparing every pair.
     if (disjoint(cover))
         return true;
+    // A pass joins to each region, in the cover's order, every later region that meets it as it grows, and the passes
+    // repeat until one joins nothing. Only a region that meets a later one when the pass starts can begin a join in
+    // that pass: before a region's own turn the later regions' boxes do not change (a turn changes its own region and
+    // removes later ones), so a region that meets no later one then finds none in its turn. The sweep names those
+    // regions (first), and the others' turns are left out; the joins, their order and the boxes are those of comparing
+    // every pair in every pass, which this did until 1 December 2026: 8 million comparisons a pass at 4,095 regions,
+    // most of a solve whose factors' regions met from step to step.
     bool changed = true;
     while (changed) {
         changed = false;
-        for (size_t i = 0; i < cover.size(); ++i)
+        // A box that is not finite has no bounds for the sweep to sort: every region takes its turn then, as before.
+        const bool nonfinite = std::any_of(cover.begin(), cover.end(), [](const Root &root) {
+            return !acb_is_finite(root.box.value());
+        });
+        std::vector<bool> first(cover.size(), nonfinite);
+        if (!nonfinite) visit_overlaps(cover, [&](size_t i, size_t j) {
+            first[std::min(i, j)] = true;
+            return true;
+        });
+        for (size_t i = 0; i < cover.size(); ++i) {
+            if (!first[i]) continue;
             for (size_t j = i + 1; j < cover.size();) {
                 if (!acb_overlaps(cover[i].box.value(), cover[j].box.value())) {
                     ++j;
@@ -344,8 +361,10 @@ bool merge_overlapping(std::vector<Root> &cover, slong precision) {
                 cover[i].certificate = "complete-factor-cover-union";
                 cover[i].publish(precision);
                 cover.erase(cover.begin() + static_cast<std::ptrdiff_t>(j));
+                first.erase(first.begin() + static_cast<std::ptrdiff_t>(j));
                 changed = true;
             }
+        }
     }
     return false;
 }

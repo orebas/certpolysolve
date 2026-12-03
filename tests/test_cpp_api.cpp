@@ -6,8 +6,10 @@
 #include <certpolysolve/certpolysolve.hpp>
 #include <chrono>
 #include <cmath>
+#include <compare>
 #include <format>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <stop_token>
@@ -32,6 +34,21 @@ void numbers() {
     require(z.real() == "3@-1" && z.imag() == "-1@1" && !z.is_real(), "complex<double>");
     const Number w = Number::complex("1/2", 3);
     require(w.real() == "1/2" && w.imag() == "3", "Number::complex");
+    // Zero is zero however the grammar writes it (code review of 22 November 2026, A5: is_real() and exact() compared
+    // the text with "0", so ball(Number::complex(-2, "0.0"), r) gave a real value an imaginary radius).
+    // The library is the judge: it reads each zero as 0, and each other text as a nonzero number or refuses it.
+    const auto library_zero = [](const char *text) {
+        const Polynomial p{Number::complex(1, text)};
+        return p.ok() && p[0].value.imag() == "0";
+    };
+    for (const char *zero : {"0", "0.0", "-0", "+.0", "0.", "0/7", "0/-7", "0@5", "-0@-5", "0e9", "0.0E-3", "00", " 0 "})
+        require(Number::complex(1, zero).is_real() && certpolysolve::ball(1, zero).exact() && library_zero(zero),
+                std::string("zero as '") + zero + "'");
+    for (const char *other : {"1", "0.01", "1e0", "1@-5", "0/0", "0/1/2", "0@x", "0@", "0e", "0.0/5", ".", "", "-", "0x0", "0 0"})
+        require(!Number::complex(1, other).is_real() && !certpolysolve::ball(1, other).exact() && !library_zero(other),
+                std::string("not zero: '") + other + "'");
+    require(certpolysolve::ball(Number::complex(-2, "0.0"), "1/1000").imag_radius.real() == "0",
+            "a real value's ball has no imaginary radius");
 }
 void polynomials() {
     // braces and parentheses mean the same thing: the constant 3
@@ -109,6 +126,13 @@ void polynomials() {
     require(!wrong.ok(), "a bad number is remembered");
     const auto r = certpolysolve::solve(wrong);
     require(!r.ok() && r.stop() == certpolysolve::Stop::error && !r.message().empty(), "a bad input's solve reports it");
+    // A copy whose C call is refused remembers why, as a set does: the copy of a moved-from polynomial (code review of
+    // 22 November 2026, A5: it dropped the refusal and reported ok() with no polynomial).
+    Polynomial moved_from{1, 2};
+    const auto taken = std::move(moved_from);
+    const Polynomial copied(moved_from);
+    require(taken.ok() && !copied.ok() && !copied.status().empty() && copied.get() == nullptr,
+            "the copy of a moved-from polynomial: " + copied.status());
 }
 void solving() {
     const auto x = Polynomial::x();
@@ -163,6 +187,24 @@ void solving() {
     require(certpolysolve::solve(x * x - 2, tolerant).ok(), "an absolute tolerance");
     tolerant.absolute_tolerance = "-1";
     require(certpolysolve::solve(x * x - 2, tolerant).stop() == certpolysolve::Stop::error, "a negative tolerance accepted");
+    // A tolerance or cluster radius is one real number: an imaginary part is refused, not dropped, and a zero one is
+    // accepted however it is written.
+    tolerant.absolute_tolerance = certpolysolve::Number::complex("1/10", "5");
+    const auto complex_tolerance = certpolysolve::solve(x * x - 2, tolerant);
+    require(complex_tolerance.stop() == certpolysolve::Stop::error &&
+                complex_tolerance.message().find("absolute tolerance") != std::string::npos,
+            std::format("a complex tolerance: {}, {}", complex_tolerance.stop(), complex_tolerance.message()));
+    tolerant.absolute_tolerance = std::complex<double>(0.5, -0.25);
+    require(certpolysolve::solve(x * x - 2, tolerant).stop() == certpolysolve::Stop::error, "a std::complex tolerance accepted");
+    tolerant.absolute_tolerance = certpolysolve::Number::complex("1e-10", "0/7");
+    require(certpolysolve::solve(x * x - 2, tolerant).ok(), "a tolerance whose imaginary part is zero");
+    const auto complex_radius =
+        certpolysolve::solve(x * x - 2, {.goal = certpolysolve::Goal::clusters(certpolysolve::Number::complex("1e-6", "1"))});
+    require(complex_radius.stop() == certpolysolve::Stop::error &&
+                complex_radius.message().find("cluster radius") != std::string::npos,
+            std::format("a complex cluster radius: {}, {}", complex_radius.stop(), complex_radius.message()));
+    require(certpolysolve::solve(x * x - 2, {.goal = certpolysolve::Goal::clusters(certpolysolve::Number::complex("1e-6", "0.0"))}).ok(),
+            "a cluster radius whose imaginary part is zero");
     certpolysolve::ResourceLimits limits;
     cps_resource_limits defaults;
     cps_resource_limits_default(&defaults);
@@ -227,6 +269,107 @@ void other_inputs() {
     const auto s = certpolysolve::real_roots(secular);
     require(s.ok() && s.roots().size() == 3 && s.roots()[2].box.real.contains(4), "a secular equation: " + s.message());
 }
+// Program values and their program's lifetime (code review of 22 November 2026). A value that outlives its Program
+// keeps the program it records into alive (A1: the recording held a raw pointer, and recording through such a value
+// wrote into freed memory, which only valgrind or ASan sees).
+void program_lifetimes() {
+    std::optional<certpolysolve::ProgramValue> outliving;
+    {
+        const auto gone = certpolysolve::Program::from([&](auto x) { outliving = x * x; return x - 1; });
+        require(gone.ok(), "a program whose value outlives it: " + gone.status());
+    }
+    const auto negated = -*outliving;
+    const auto later = certpolysolve::Program::from([&](auto x) { return x * (negated * 3 + *outliving); });
+    require(!later.ok() && later.status().find("another program") != std::string::npos,
+            "a value of a destroyed program is still another program's: " + later.status());
+    // A moved-from Program may only be destroyed or assigned to, but its getters answer as a moved-from Polynomial's
+    // do and its solve is the C call's error (A2: ok() and status() read through its null recording).
+    auto source = certpolysolve::Program::from([](auto x) { return x - 1; });
+    const auto moved = std::move(source);
+    require(moved.ok() && source.ok() && source.status().empty() && source.get() == nullptr, "a moved-from program's getters");
+    require(certpolysolve::solve(source).stop() == certpolysolve::Stop::error, "a moved-from program was solved");
+    source = moved;
+    require(source.ok() && certpolysolve::solve(source).ok(), "a program assigned after its move");
+    // A moved-from ProgramValue has no recording either: an operation on it records nothing, and an operand made from
+    // it is refused by name (every operation read through its null recording).
+    const auto with_moved = certpolysolve::Program::from([](auto x) {
+        auto kept = x * x;
+        const auto taken = std::move(kept);
+        return taken + (-kept + 1) * pow(kept, 2);
+    });
+    require(!with_moved.ok() && with_moved.status().find("moved from") != std::string::npos,
+            "a moved-from operand: " + with_moved.status());
+    const auto returned_moved = certpolysolve::Program::from([](auto x) {
+        auto kept = x - 1;
+        [[maybe_unused]] const auto taken = std::move(kept);
+        return kept;
+    });
+    require(!returned_moved.ok(), "a moved-from result was accepted");
+}
+// A Dyadic that is no number (a NaN, an infinity, text that is no number, or a midpoint or width too large to write
+// exactly) is not equal to anything and not ordered, gives NaN as a double and says so (ok()). It compared equal to
+// everything and gave 0. A valid end too large for a fraction is written as m@e, where it gave no text.
+void exact_ends_that_are_no_number() {
+    using certpolysolve::Dyadic;
+    using certpolysolve::Interval;
+    const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+    const Dyadic zero(0), one(1);
+    for (const Dyadic &bad : {Dyadic(nan), Dyadic(inf), Dyadic(-inf), Dyadic("abc", "0"), Dyadic("1", "x"), Dyadic("", "0")}) {
+        const std::string what = "'" + bad.mantissa() + "@" + bad.exponent() + "'";
+        require(!bad.ok(), what + " is no number");
+        for (const Dyadic &x : {zero, one, bad}) {
+            require(!(bad == x) && bad != x && !(x == bad), what + " equals nothing");
+            require(!(bad < x) && !(bad <= x) && !(bad > x) && !(bad >= x), what + " is not ordered");
+            require((bad <=> x) == std::partial_ordering::unordered, what + " compares unordered");
+        }
+        require(std::isnan(bad.to_double()) && std::isnan(bad.to_double(certpolysolve::Rounding::down)), what + " as a double");
+        require(!Interval{zero, one}.contains(bad), what + " is in no interval");
+        require(!Interval{bad, one}.contains(zero) && !Interval{bad, bad}.is_point(), what + " bounds no interval");
+        require(!Interval{bad, one}.mid().ok() && !Interval{bad, one}.width().ok(), what + " has no midpoint or width");
+    }
+    require(!Interval{zero, one}.contains(nan) && !Interval{zero, one}.contains(inf), "doubles that are no number");
+    // Every number still compares as before.
+    require(zero.ok() && Dyadic().ok() && Dyadic(-0.1).ok() && Dyadic(5e-324).ok(), "numbers");
+    require((zero <=> one) == std::partial_ordering::less && (one <=> zero) == std::partial_ordering::greater &&
+                (one <=> Dyadic("2", "-1")) == std::partial_ordering::equivalent && one == Dyadic("2", "-1"),
+            "numbers are ordered");
+    // A valid interval whose exact midpoint and width need more than 10^12 bits.
+    const Dyadic big("1", "1000000000000"), small("1", "-1000000000000");
+    const Interval wide{one, big};
+    require(big.ok() && small.ok() && one < big && small < one && zero < small, "extreme numbers are ordered");
+    require(!wide.mid().ok() && !wide.width().ok() && std::isnan(wide.mid().to_double()), "no exact midpoint");
+    certpolysolve::Root lopsided;
+    lopsided.box = {wide, Interval{zero, zero}};
+    require(std::isnan(lopsided.centre().real()) && lopsided.centre().imag() == 0, "no centre, and not 0");
+    // Their text: the exact m@e, which reads back, where the fraction cannot be written.
+    require(big.to_string() == "1@1000000000000" && small.to_string() == "1@-1000000000000", big.to_string());
+    require(Dyadic::parse(big.to_string()) == big && Dyadic::parse(small.to_string()) == small, "it reads back");
+    require(Dyadic(0.75).to_string() == "3/4" && Dyadic(6).to_string() == "6" && Dyadic(nan).to_string().empty(), "other text");
+    // Printed, they are the same text where no decimal can be formed (beyond about 2^(+-2^30)), and decimals elsewhere.
+    for (const Dyadic &x : {big, small, Dyadic("-3", "1000000000000")}) {
+        require(x.format(17) == x.to_string() && x.format(1) == x.to_string(), "format: '" + x.format(17) + "'");
+        require(std::format("{}", x) == x.to_string() && std::format("{:.5}", x) == x.to_string(), "std::format of an end");
+    }
+    require(std::format("{:.3}", wide) == "[1, 1@1000000000000]", "an interval: " + std::format("{:.3}", wide));
+    require(Dyadic("1", "1000000000").format(3) == "4.61e+301029995" && Dyadic(0.75).format(17) == "0.75" &&
+                std::format("{:.3}", Dyadic("1", "-1000000000")) == "2.17e-301029996",
+            "decimals: " + Dyadic("1", "1000000000").format(3) + ", " + Dyadic("1", "-1000000000").format(3));
+    require(Dyadic(nan).format(17).empty() && std::format("{}", Dyadic("abc", "0")).empty(), "no number has no text");
+    // An end a solve returns.
+    const auto far = certpolysolve::solve(Polynomial{"-1@1000000000000", 1});
+    require(far.ok() && far.roots().size() == 1 && far.roots()[0].box.real.contains(big), "x - 2^(10^12)");
+    const auto &end = far.roots()[0].box.real.lo;
+    require(end.ok() && !end.to_string().empty() && Dyadic::parse(end.to_string()) == end, "its end's text: " + end.to_string());
+    require(std::format("{:.5}", far.roots()[0]) == "1@1000000000000", "the root: " + std::format("{:.5}", far.roots()[0]));
+    // A solve already refuses what is no number, wherever it comes in.
+    for (const Number &x : {Number(nan), Number(inf), Number("abc")}) {
+        require(certpolysolve::solve(Polynomial{x, 1}).stop() == certpolysolve::Stop::error, "a coefficient");
+        require(certpolysolve::solve(Polynomial{-2, 0, 1}, {.goal = certpolysolve::Goal::clusters(x)}).stop() ==
+                    certpolysolve::Stop::error, "a cluster radius");
+        require(certpolysolve::real_roots(Polynomial{-2, 0, 1}, certpolysolve::between(0, x)).stop() ==
+                    certpolysolve::Stop::error, "an end of a region");
+    }
+}
 // C42: a list either way round, named, and the roots as numbers.
 void list_forms_and_values() {
     const auto text = [](const Polynomial &p) { return std::format("{}", p); };
@@ -269,6 +412,8 @@ int main() {
         polynomials();
         solving();
         other_inputs();
+        program_lifetimes();
+        exact_ends_that_are_no_number();
         list_forms_and_values();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
