@@ -763,8 +763,8 @@ CPS_API cps_error cps_result_get_statistics(const cps_result *, cps_statistics *
 
 How the size field works:
 - The caller sets `out->size = sizeof(cps_statistics)`.
-- A size smaller than the 0.5 layout gives `CPS_INVALID_ARGUMENT`, and `*out` is left unchanged.
-- Otherwise the library fills the fields that fit, leaves the bytes beyond untouched, and sets `size` to the number of bytes it filled.
+- A size smaller than the library's layout gives `CPS_INVALID_ARGUMENT`, and `*out` is left unchanged.
+- Otherwise the library fills its layout, leaves the bytes beyond untouched, and sets `size` to the number of bytes it filled.
 - NULL gives `CPS_INVALID_ARGUMENT`.
 - The C++ `statistics()` sets the size itself.
 - The stage times promised are `total_ns` and `preparation_ns`; the finer stages are diagnostics.
@@ -907,7 +907,7 @@ typedef enum cps_stop_reason {
 |---|---|---|
 | `#define CPS_VERSION_MAJOR 0`, `CPS_VERSION_MINOR 7`, `CPS_VERSION_PATCH 0`, `CPS_VERSION_STRING "0.7.0"` | the same macros | The version of the headers. |
 | `const char *cps_version(void)` | `const char *version()` | The library's version, the same string as `CPS_VERSION_STRING` in the headers it was built with. It is static. |
-| `#define CPS_ABI_VERSION 2u`; `uint32_t cps_abi_version(void)` | `uint32_t abi_version()` | Informational. Raised whenever the binary interface changes. |
+| `#define CPS_ABI_VERSION 3u`; `uint32_t cps_abi_version(void)` | `uint32_t abi_version()` | Informational. Raised whenever the binary interface changes. |
 | `const char *cps_backend_version(void)` | `const char *backend_version()` | FLINT's version string. |
 
 - Before 1.0.0 there is no compatibility promise of any kind. Any release may change the API, the ABI and the behaviour.

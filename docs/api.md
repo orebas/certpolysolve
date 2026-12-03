@@ -1250,7 +1250,7 @@ destroy functions.
 |---|---|---|
 | `CPS_VERSION_MAJOR` 0, `CPS_VERSION_MINOR` 7, `CPS_VERSION_PATCH` 0, `CPS_VERSION_STRING` "0.7.0" | the same macros | the version of the headers |
 | `cps_version()` | `certpolysolve::version()` | the library's version string: `CPS_VERSION_STRING` of the headers it was built with |
-| `CPS_ABI_VERSION` (2), `cps_abi_version()` | `certpolysolve::abi_version()` | the binary interface's number, raised whenever it changes; informational |
+| `CPS_ABI_VERSION` (3), `cps_abi_version()` | `certpolysolve::abi_version()` | the binary interface's number, raised whenever it changes; informational |
 | `cps_backend_version()` | `certpolysolve::backend_version()` | FLINT's version string |
 
 Before 1.0.0 no compatibility of any kind is promised: any release may change the API, the ABI and the behaviour.

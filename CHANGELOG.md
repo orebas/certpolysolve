@@ -79,6 +79,11 @@ method's, below), 21 inputs with repeated factors and three large inputs.
   finisher (below) is the piecewise method's own work, and a call with a budget now gets it. A new field,
   `cps_statistics.solve_sweeps`, is the most sweeps one solve made, at most the budget (`cps_statistics.sweeps`
   counts every sweep of the call). An input split into factors reports its factors' counters.
+- **The binary interface's number is 3** (`CPS_ABI_VERSION`, `cps_abi_version()`), where it was 2. `cps_statistics`
+  gained `solve_sweeps` at its end (above), and `cps_result_get_statistics` refuses a size smaller than the
+  library's layout, so a program built against an older header must be rebuilt to read the statistics: until it
+  is, C gets `CPS_INVALID_ARGUMENT` and C++ gets zeros. The exported functions are those of 0.6.0, and no other C
+  struct changed.
 - A literal with a sign after the decimal point (`".-2"`) is refused.
 - C++: a tolerance or a cluster radius with a nonzero imaginary part is refused (`Stop::error`); its imaginary part
   was dropped.

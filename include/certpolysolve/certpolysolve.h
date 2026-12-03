@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define CPS_ABI_VERSION 2u
+#define CPS_ABI_VERSION 3u
 /* The version of these headers; cps_version() reports the library's. No compatibility of any kind is promised
    before 1.0.0. */
 #define CPS_VERSION_MAJOR 0
