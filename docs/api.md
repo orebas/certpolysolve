@@ -791,9 +791,10 @@ constant polynomial, the empty secular sum and a constant program alike.
   range, and its precision budget. The regime exit is Auto's where Auto would choose piecewise (piecewise leaves
   once its work overruns the selector's estimate by a global solve's minimum budget), and elsewhere piecewise leaves
   once its work passes that budget: so on an input Auto sends to piecewise, forcing piecewise gives Auto's piecewise
-  route, and on most others the answer comes from secular after a short attempt. `cps_result_handoff` reports the
-  hand-off and its reason. The caller's own stops stay with piecewise: a spent work budget, the time limit, the
-  token.
+  route, except that Auto's also leaves at the end of a round, from the second on, that found no root the round
+  before it had not, and the forced method goes on until its regime exit; on most other inputs the answer comes from
+  secular after a short attempt. `cps_result_handoff` reports the hand-off and its reason. The caller's own stops stay
+  with piecewise: a spent work budget, the time limit, the token.
 
 ### Real-only queries and regions
 

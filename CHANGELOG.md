@@ -2,7 +2,38 @@
 
 ## 0.7.0 (3 December 2026)
 
-Each number below was measured when its change was made, against the version just before it.
+The first section compares 0.7.0 with 0.6.0 side by side. Each number in the others was measured when its change
+was made, against the version just before it.
+
+### Against 0.6.0
+
+The two versions solved the same jobs of our benchmark corpus one after the other on the same core of one machine
+(an AMD Ryzen 9 5900XT: x86-64 with AVX2 and FMA), one thread a solve, each timed by the solve's own clock: the jobs
+that both versions finish in 1 to 240 seconds by our records of each (but for two sets of the forced piecewise
+method's, below), 21 inputs with repeated factors and three large inputs.
+
+- **No job is confirmed slower.** 19 jobs were more than 8% slower at their first solve; solved four times with each
+  version, all 19 are within noise. Every other job is within 8% (or 0.1 s).
+- **Memory:** no job's peak grew by more than 21 MB.
+- **0.6.0 does not finish one of them:** Auto on an input of degree 32,768 with repeated factors used the 8 GB we
+  allowed and was stopped after 70 s. 0.7.0 solves it in 18 s with 0.34 GB.
+- **Time,** 0.7.0's as a share of 0.6.0's, summed over the 1,145 jobs both finish: 0.78 (15,531 s to 12,088 s).
+  - Auto: 0.39 at the approximation goal (154 jobs, 2,104 s to 827 s) and 0.97 at the accuracy goal (81 jobs); 0.14
+    on the inputs with repeated factors (20 jobs, 598 s to 82 s); 0.99 at 10, 333 and 3,322 bits (27 jobs); 0.88 for
+    the real roots only (90 jobs); 0.90 on a set of hard inputs with real coefficients (70 jobs: close roots,
+    orthogonal polynomials, eliminants, sparse inputs up to degree 1,048,574).
+  - The piecewise method, forced: 0.26 (57 jobs, 710 s to 184 s).
+  - The classical method, forced: 0.93 at the approximation goal and 0.91 at the accuracy goal (241 and 220 jobs).
+  - The secular method, forced: 0.91 and 0.98 (106 and 68 jobs).
+  - Two inputs of degree 32 with deep clusters, under the accuracy goal by each method: 1.00 (8 jobs).
+- **Large inputs:** Auto on a dense input of degree 131,072 with random complex coefficients, 216 s and 3.7 GB to
+  47 s and 1.4 GB. The forced secular method on dense inputs of degree 6,145 and 12,289 with random coefficients,
+  where the change to the floating-point flags gave up 6 to 9% (under "Fixed"): 0.76 to 0.85 of 0.6.0's time with
+  complex coefficients (at 12,289, 268 s and 4.8 GB to 203 s and 0.8 GB) and 0.93 to 1.01 with real ones.
+- **Not timed side by side,** by our records of each version, made two weeks apart: the 6,224 jobs that both finish
+  in under a second (0.89 of the time); two sets of the forced piecewise method, with time limits of 30 s and 600 s
+  (205 jobs nearly all under a second, 0.98; 12 large inputs, 0.19); the three other jobs over 240 s (0.91 to
+  0.99); and the 46 that neither finishes in its time.
 
 ### Fixed
 
@@ -34,7 +65,8 @@ Each number below was measured when its change was made, against the version jus
   stage no longer reads the floating-point exception flags, which compilers may move, add or drop; where an
   underflow could decide, a floor on the values decides instead. The bits of an answer can differ from 0.6.0's.
   Lost with it: the forced secular method on dense inputs of degree 6,145 and 12,289 with random coefficients is 6 to
-  9% slower, in code the change did not touch (its evaluation moved within its cache lines).
+  9% slower, in code the change did not touch (its evaluation moved within its cache lines); against 0.6.0, later
+  changes make it up ("Against 0.6.0").
 
 ### Changed for callers
 

@@ -33,7 +33,7 @@ say the term, defined here once.
 | rung | one step up a ladder | `rung` | one step of a precision or model-accuracy ladder |
 | owner | a proved region in the ledger | `PiecewiseOwnership` | a region whose count is proved and kept while the models and the precision change |
 | guard | a candidate's first, coarse proof | `guard` | the proof that reserves a root for a candidate before refinement |
-| regime exit, hand-off | the piecewise route gives the input to the secular one | `Handoff` | the piecewise route leaving on counted work, storage, range or precision |
+| regime exit, hand-off | the piecewise route gives the input to the secular one | `Handoff` | the piecewise route leaving on counted work, storage, range or precision, or under Auto after a round that found no new root |
 | subdivision fallback | a search that splits and contracts root regions | subdivision | a persistent search using proved root counts; its progress and complexity limitations are described in [the mathematics](mathematics.md#persistent-certified-subdivision-and-contraction) |
 | dovetail, the share | subdivision shares work with the iteration | `dovetail_share` | estimated arithmetic work schedules subdivision; global Auto engages after precision growth leaves a certified cluster unresolved; the share is not a wall-time fraction |
 | the selector | how the solver chooses a method | Auto, `Method::automatic` | the routing by a cost estimate in exact integers |
